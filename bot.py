@@ -292,8 +292,20 @@ async def main():
         raise RuntimeError("Missing DISCORD_TOKEN environment variable.")
 
     await start_health_server()
+
+    backoff = 60
     async with bot:
-        await bot.start(token)
+        while True:
+            try:
+                await bot.start(token)
+                break
+            except discord.HTTPException as exc:
+                if exc.status == 429:
+                    print(f"Rate limited by Discord (429). Sleeping {backoff}s...")
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 900)
+                else:
+                    raise
 
 
 if __name__ == "__main__":
