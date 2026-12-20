@@ -297,15 +297,20 @@ async def main():
     async with bot:
         while True:
             try:
+                print("Attempting Discord login...")
                 await bot.start(token)
                 break
             except discord.HTTPException as exc:
+                print(f"Discord HTTPException status={exc.status}: {exc}")
                 if exc.status == 429:
                     print(f"Rate limited by Discord (429). Sleeping {backoff}s...")
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 900)
                 else:
-                    raise
+                    await asyncio.sleep(30)
+            except Exception as exc:
+                print(f"Unexpected login error: {type(exc).__name__}: {exc}")
+                await asyncio.sleep(30)
 
 
 if __name__ == "__main__":
