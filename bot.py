@@ -19,6 +19,21 @@ intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
+DM_CONTEXTS = app_commands.AppCommandContext(
+    guild=True, dm_channel=True, private_channel=True
+)
+DM_INSTALLS = app_commands.AppInstallationType(guild=True, user=True)
+
+
+def dm_enabled():
+    def decorator(cmd):
+        cmd.allowed_contexts = DM_CONTEXTS
+        cmd.installation_types = DM_INSTALLS
+        return cmd
+
+    return decorator
+
+
 # Optional fallback mappings if someone isn't in any shared server:
 MANUAL_IDS: dict[str, int] = {}
 
@@ -151,9 +166,7 @@ _UNARY_OPS = {
 def normalize_math_expr(expr: str) -> str:
     cleaned = expr.strip()
     cleaned = cleaned.replace("×", "*").replace("÷", "/")
-    # Convert standalone x/X between numbers/parens into multiplication: 183x92 -> 183*92
     cleaned = re.sub(r"(?<=[0-9\)])\s*[xX]\s*(?=[0-9\(])", "*", cleaned)
-    # Implicit multiplication: 3(1/3) -> 3*(1/3), )( -> )*(
     cleaned = re.sub(r"(?<=[0-9\)])\s*\(", "*(", cleaned)
     cleaned = re.sub(r"\)\s*(?=[0-9\(])", ")*", cleaned)
     cleaned = cleaned.replace("^", "**")
@@ -253,7 +266,6 @@ async def find_list_doc(name: str, projection: Optional[dict] = None) -> Optiona
     if doc:
         return doc
 
-    # Legacy fallback for older docs where _id was lowercase and key wasn't stored
     return await lists_col.find_one({"_id": key}, projection)
 
 
@@ -586,7 +598,6 @@ async def setup_hook():
         db_name = os.getenv("MONGODB_DB", "discord_lists")
         mongo_client = AsyncIOMotorClient(uri)
         lists_col = mongo_client[db_name]["lists"]
-        # Non-destructive: preserves all existing lists and players.
         await lists_col.create_index("_id")
         await lists_col.create_index("key")
         print(f"Connected to MongoDB (db={db_name}, collection=lists).", flush=True)
@@ -602,6 +613,7 @@ async def on_ready():
 
 
 @bot.tree.command(name="listcreate", description="Create a new player list")
+@dm_enabled()
 @app_commands.describe(name="Name of the list (capitals allowed)")
 async def list_create(interaction: discord.Interaction, name: str):
     if not await has_modify_role(interaction.user, interaction.guild):
@@ -632,6 +644,7 @@ async def list_create(interaction: discord.Interaction, name: str):
 
 
 @bot.tree.command(name="listrename", description="Rename an existing list while keeping its players")
+@dm_enabled()
 @app_commands.describe(list_name="Current list", new_name="New name (capitals allowed)")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_rename(interaction: discord.Interaction, list_name: str, new_name: str):
@@ -677,6 +690,7 @@ async def list_rename(interaction: discord.Interaction, list_name: str, new_name
 
 
 @bot.tree.command(name="listdelete", description="Delete an existing list")
+@dm_enabled()
 @app_commands.describe(list_name="Choose a list to delete")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_delete(interaction: discord.Interaction, list_name: str):
@@ -703,6 +717,7 @@ async def list_delete(interaction: discord.Interaction, list_name: str):
 
 
 @bot.tree.command(name="listadd", description="Add a Discord player ID to a list")
+@dm_enabled()
 @app_commands.describe(player_id="Player's Discord numeric ID", list_name="Target list")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_add(interaction: discord.Interaction, player_id: str, list_name: str):
@@ -750,6 +765,7 @@ async def list_add(interaction: discord.Interaction, player_id: str, list_name: 
 
 
 @bot.tree.command(name="listremove", description="Open a menu to remove people from a list")
+@dm_enabled()
 @app_commands.describe(list_name="Choose a list")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_remove(interaction: discord.Interaction, list_name: str):
@@ -796,6 +812,7 @@ async def list_remove(interaction: discord.Interaction, list_name: str):
 
 
 @bot.tree.command(name="listsub", description="Subtract a player from a list using their Discord ID")
+@dm_enabled()
 @app_commands.describe(
     list_name="Choose a list",
     player_id="Player's Discord numeric ID (or mention)",
@@ -845,6 +862,7 @@ async def list_sub(interaction: discord.Interaction, list_name: str, player_id: 
 
 
 @bot.tree.command(name="listall", description="Show all lists or all unique players")
+@dm_enabled()
 @app_commands.describe(
     view="Show lists or combined deduplicated players",
     ping="Whether to ping people when showing players",
@@ -904,6 +922,7 @@ async def list_all(
 
 
 @bot.tree.command(name="list", description="Show everyone in a list with pings and usernames")
+@dm_enabled()
 @app_commands.describe(
     list_name="Choose a list",
     show="Display mode",
@@ -950,6 +969,7 @@ async def list_show(
 
 
 @bot.tree.command(name="listpick", description="Pick a random quantity of unique people from a list or all")
+@dm_enabled()
 @app_commands.describe(
     list_name="Choose a list or 'all'",
     quantity="How many people to pick",
@@ -1016,6 +1036,7 @@ async def list_pick(
 
 
 @bot.tree.command(name="pa", description="Count pings or people in pasted text")
+@dm_enabled()
 @app_commands.describe(
     mode="all counts every ping/entry; no_extras ignores duplicate pings",
     text="Paste message text or pings to count",
@@ -1040,6 +1061,7 @@ async def slash_pa(
 
 
 @bot.tree.command(name="font", description="Convert text into a styled font or PNG")
+@dm_enabled()
 @app_commands.describe(
     style="Font style (bold, italic, script, mono, wide, comic)",
     text="Text to convert",
@@ -1072,6 +1094,7 @@ async def slash_font(interaction: discord.Interaction, style: str, text: str):
 
 
 @bot.tree.command(name="ft", description="Build a feedback template from pasted @username or <@ID> lines")
+@dm_enabled()
 @app_commands.describe(text="Lines starting with @username or <@ID>")
 async def slash_ft(interaction: discord.Interaction, text: str):
     if not await has_modify_role(interaction.user, interaction.guild):
@@ -1094,6 +1117,7 @@ async def slash_ft(interaction: discord.Interaction, text: str):
 
 
 @bot.tree.command(name="math", description="Evaluate a math expression using PEMDAS")
+@dm_enabled()
 @app_commands.describe(expression="Example: 1+1")
 async def slash_math(interaction: discord.Interaction, expression: str):
     try:
@@ -1114,6 +1138,7 @@ async def slash_math(interaction: discord.Interaction, expression: str):
 
 
 @bot.tree.command(name="helptemplate", description="Show available commands (User App friendly)")
+@dm_enabled()
 @app_commands.describe(command_name="Optional specific command to inspect")
 @app_commands.autocomplete(command_name=help_command_autocomplete)
 async def slash_help_template(
@@ -1265,6 +1290,7 @@ async def help_template(ctx: commands.Context, command_name: str | None = None):
 
 
 @bot.tree.context_menu(name="Format Feedback")
+@dm_enabled()
 async def format_context_menu(
     interaction: discord.Interaction, message: discord.Message
 ):
@@ -1288,6 +1314,7 @@ async def format_context_menu(
 
 
 @bot.tree.context_menu(name="PA - All")
+@dm_enabled()
 async def pa_all_context_menu(
     interaction: discord.Interaction, message: discord.Message
 ):
@@ -1299,6 +1326,7 @@ async def pa_all_context_menu(
 
 
 @bot.tree.context_menu(name="PA - No Extras")
+@dm_enabled()
 async def pa_no_extras_context_menu(
     interaction: discord.Interaction, message: discord.Message
 ):
