@@ -88,7 +88,7 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "desc": "Converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or PNG image.",
     },
     "math": {
-        "usage": "`/math <expression>` or `!math <expression>`",
+        "usage": "`/math 1+1` or `!math 1+1`",
         "desc": "Anyone can use: evaluates math with PEMDAS (supports `x`, `*`, `/`, `^`, and parentheses).",
     },
     "helptemplate": {
@@ -1094,7 +1094,7 @@ async def slash_ft(interaction: discord.Interaction, text: str):
 
 
 @bot.tree.command(name="math", description="Evaluate a math expression using PEMDAS")
-@app_commands.describe(expression="Example: 183x92 or 74/12/3x(1/3)")
+@app_commands.describe(expression="Example: 1+1")
 async def slash_math(interaction: discord.Interaction, expression: str):
     try:
         normalized, result = evaluate_pemdas(expression)
