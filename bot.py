@@ -121,10 +121,61 @@ async def resolve_username(user_id: int) -> str:
         if member:
             return member.name
     try:
-        user = await bot.fetch_user(user_id)
+        user = await asyncio.wait_for(bot.fetch_user(user_id), timeout=2.5)
         return user.name
     except Exception:
         return str(user_id)
+
+
+async def resolve_usernames_bulk(user_ids: list[int]) -> dict[int, str]:
+    resolved: dict[int, str] = {}
+    missing: list[int] = []
+
+    for uid in user_ids:
+        cached = bot.get_user(uid)
+        if cached:
+            resolved[uid] = cached.name
+            continue
+
+        found_name = None
+        for guild in bot.guilds:
+            member = guild.get_member(uid)
+            if member:
+                found_name = member.name
+                break
+
+        if found_name:
+            resolved[uid] = found_name
+        else:
+            missing.append(uid)
+
+    async def _fetch_one(uid: int) -> tuple[int, str]:
+        try:
+            user = await asyncio.wait_for(bot.fetch_user(uid), timeout=2.5)
+            return uid, user.name
+        except Exception:
+            return uid, str(uid)
+
+    if missing:
+        fetched = await asyncio.gather(*(_fetch_one(uid) for uid in missing))
+        for uid, uname in fetched:
+            resolved[uid] = uname
+
+    return resolved
+
+
+async def send_followup_lines(interaction: discord.Interaction, lines: list[str]):
+    chunk = ""
+    for line in lines:
+        candidate = f"{chunk}\n{line}".strip() if chunk else line
+        if len(candidate) > 1900:
+            await interaction.followup.send(chunk)
+            chunk = line
+        else:
+            chunk = candidate
+
+    if chunk:
+        await interaction.followup.send(chunk)
 
 
 async def list_name_autocomplete(
@@ -165,10 +216,10 @@ class RemovePlayersSelect(discord.ui.Select):
             {"$pull": {"players": {"$in": ids_to_remove}}},
         )
 
-        removed_lines = []
-        for uid in ids_to_remove:
-            uname = await resolve_username(uid)
-            removed_lines.append(f"<@{uid}> (@{uname})")
+        usernames = await resolve_usernames_bulk(ids_to_remove)
+        removed_lines = [
+            f"<@{uid}> (@{usernames.get(uid, uid)})" for uid in ids_to_remove
+        ]
 
         await interaction.response.edit_message(
             content=f"Removed from **{self.list_name}**:\n" + "\n".join(removed_lines),
@@ -374,16 +425,15 @@ async def list_remove(interaction: discord.Interaction, list_name: str):
         )
         return
 
-    options: list[discord.SelectOption] = []
-    for uid in players[:25]:
-        uname = await resolve_username(uid)
-        options.append(
-            discord.SelectOption(
-                label=f"@{uname}"[:100],
-                description=f"ID: {uid}"[:100],
-                value=str(uid),
-            )
+    usernames = await resolve_usernames_bulk(players[:25])
+    options: list[discord.SelectOption] = [
+        discord.SelectOption(
+            label=f"@{usernames.get(uid, uid)}"[:100],
+            description=f"ID: {uid}"[:100],
+            value=str(uid),
         )
+        for uid in players[:25]
+    ]
 
     await interaction.response.send_message(
         f"Choose who to remove from **{clean}**:",
@@ -441,18 +491,20 @@ async def list_all(interaction: discord.Interaction, view: app_commands.Choice[s
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
 
+    await interaction.response.defer()
+
     cursor = lists_col.find({}).sort("_id", 1)
     docs = [doc async for doc in cursor]
 
     if view.value == "lists":
         if not docs:
-            await interaction.response.send_message("No lists found.")
+            await interaction.followup.send("No lists found.")
             return
         lines = [
             f"• **{doc['_id']}** ({len(set(doc.get('players', [])))} players)"
             for doc in docs
         ]
-        await interaction.response.send_message("\n".join(lines))
+        await send_followup_lines(interaction, lines)
         return
 
     unique_ids: list[int] = []
@@ -465,15 +517,12 @@ async def list_all(interaction: discord.Interaction, view: app_commands.Choice[s
                 unique_ids.append(uid_int)
 
     if not unique_ids:
-        await interaction.response.send_message("No players found across any lists.")
+        await interaction.followup.send("No players found across any lists.")
         return
 
-    lines = []
-    for uid in unique_ids:
-        uname = await resolve_username(uid)
-        lines.append(f"<@{uid}> @{uname}")
-
-    await interaction.response.send_message("\n".join(lines))
+    usernames = await resolve_usernames_bulk(unique_ids)
+    lines = [f"<@{uid}> @{usernames.get(uid, uid)}" for uid in unique_ids]
+    await send_followup_lines(interaction, lines)
 
 
 @bot.tree.command(name="list", description="Show everyone in a list with pings and usernames")
@@ -493,23 +542,22 @@ async def list_show(
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
 
+    await interaction.response.defer()
+
     clean = normalize_list_name(list_name)
     doc = await lists_col.find_one({"_id": clean})
     if not doc:
-        await interaction.response.send_message(f"List **{clean}** not found.", ephemeral=True)
+        await interaction.followup.send(f"List **{clean}** not found.")
         return
 
     players: list[int] = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
     if not players:
-        await interaction.response.send_message(f"List **{clean}** is empty.")
+        await interaction.followup.send(f"List **{clean}** is empty.")
         return
 
-    lines = []
-    for uid in players:
-        uname = await resolve_username(uid)
-        lines.append(f"<@{uid}> @{uname}")
-
-    await interaction.response.send_message("\n".join(lines))
+    usernames = await resolve_usernames_bulk(players)
+    lines = [f"<@{uid}> @{usernames.get(uid, uid)}" for uid in players]
+    await send_followup_lines(interaction, lines)
 
 
 @bot.command(name="ft")
