@@ -69,6 +69,34 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "usage": "Reply to a message -> `!font <style>`",
         "desc": "Converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or renders a PNG image if a matching `.ttf` file is in `fonts/` (`comic sans ms`, `comic sans`, `comic`).",
     },
+    "listcreate": {
+        "usage": "`/listcreate <name>`",
+        "desc": "Creates a new persistent list in MongoDB without modifying existing lists.",
+    },
+    "listdelete": {
+        "usage": "`/listdelete <list_name>`",
+        "desc": "Deletes an existing list from MongoDB.",
+    },
+    "listadd": {
+        "usage": "`/listadd <player_id> <list_name>`",
+        "desc": "Adds a Discord user ID (or mention) to a list, skipping duplicates.",
+    },
+    "listremove": {
+        "usage": "`/listremove <list_name>`",
+        "desc": "Opens a pop-up dropdown menu so you can pick one or more players to remove from that list.",
+    },
+    "listsub": {
+        "usage": "`/listsub <list_name> <player>`",
+        "desc": "Subtracts/removes a single player from the chosen list using autocomplete options from that list.",
+    },
+    "listall": {
+        "usage": "`/listall <lists|players>`",
+        "desc": "Shows all lists or every unique player across all lists combined (duplicates removed).",
+    },
+    "list": {
+        "usage": "`/list <list_name> <people>`",
+        "desc": "Lists everyone in the chosen list, one per line as `<@id> @username`.",
+    },
 }
 
 
@@ -112,6 +140,35 @@ async def list_name_autocomplete(
         if not q or q in name:
             names.append(name)
     return [app_commands.Choice(name=n, value=n) for n in names[:25]]
+
+
+async def list_player_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    if lists_col is None:
+        return []
+    raw_list = getattr(interaction.namespace, "list_name", "")
+    clean = normalize_list_name(str(raw_list))
+    if not clean:
+        return []
+
+    doc = await lists_col.find_one({"_id": clean}, {"players": 1})
+    if not doc:
+        return []
+
+    q = current.strip().lower()
+    players: list[int] = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
+    choices: list[app_commands.Choice[str]] = []
+
+    for uid in players:
+        uname = await resolve_username(uid)
+        label = f"@{uname} ({uid})"
+        if not q or q in label.lower() or q in str(uid):
+            choices.append(app_commands.Choice(name=label[:100], value=str(uid)))
+        if len(choices) >= 25:
+            break
+
+    return choices
 
 
 class RemovePlayersSelect(discord.ui.Select):
@@ -231,13 +288,14 @@ def render_text_image(text: str, font_path: str) -> BytesIO:
 @bot.event
 async def setup_hook():
     global mongo_client, lists_col
-    uri = os.getenv("MONGODB_URI")
+    uri = os.getenv("MANGODB_URI") or os.getenv("MONGODB_URI")
     if uri:
         db_name = os.getenv("MONGODB_DB", "discord_lists")
         mongo_client = AsyncIOMotorClient(uri)
         lists_col = mongo_client[db_name]["lists"]
+        # Non-destructive: preserves all existing lists and players.
         await lists_col.create_index("_id")
-        print("Connected to MongoDB.", flush=True)
+        print(f"Connected to MongoDB (db={db_name}, collection=lists).", flush=True)
     else:
         print("WARNING: MONGODB_URI is not set; /list* commands will fail.", flush=True)
 
@@ -361,6 +419,42 @@ async def list_remove(interaction: discord.Interaction, list_name: str):
         view=RemovePlayersView(clean, options),
         ephemeral=True,
     )
+
+
+@bot.tree.command(name="listsub", description="Subtract a specific player from a list")
+@app_commands.describe(
+    list_name="Choose a list",
+    player="Choose a player from that list",
+)
+@app_commands.autocomplete(list_name=list_name_autocomplete, player=list_player_autocomplete)
+async def list_sub(interaction: discord.Interaction, list_name: str, player: str):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    clean = normalize_list_name(list_name)
+    uid = parse_discord_id(player)
+    if uid is None:
+        await interaction.response.send_message(
+            "Choose a valid player option from the autocomplete list.", ephemeral=True
+        )
+        return
+
+    doc = await lists_col.find_one({"_id": clean})
+    if not doc:
+        await interaction.response.send_message(f"List **{clean}** not found.", ephemeral=True)
+        return
+
+    players = [int(x) for x in doc.get("players", [])]
+    if uid not in players:
+        await interaction.response.send_message(
+            f"<@{uid}> is not in **{clean}**.", ephemeral=True
+        )
+        return
+
+    await lists_col.update_one({"_id": clean}, {"$pull": {"players": uid}})
+    uname = await resolve_username(uid)
+    await interaction.response.send_message(f"Removed <@{uid}> (@{uname}) from **{clean}**.")
 
 
 @bot.tree.command(name="listall", description="Show all lists or all unique players")
@@ -530,7 +624,7 @@ async def change_font(ctx: commands.Context, *, style: str):
 @bot.command(name="helptemplate")
 async def help_template(ctx: commands.Context, command_name: str | None = None):
     if command_name:
-        key = command_name.lower().lstrip("!")
+        key = command_name.lower().lstrip("!/")
         info = TEMPLATE_HELP_INFO.get(key)
         if not info:
             available = ", ".join(f"!{k}" for k in TEMPLATE_HELP_INFO)
@@ -539,14 +633,30 @@ async def help_template(ctx: commands.Context, command_name: str | None = None):
                 delete_after=8,
             )
             return
-        await ctx.reply(f"**!{key}**\nUsage: {info['usage']}\n{info['desc']}")
+        prefix = "/" if key.startswith("list") else "!"
+        await ctx.reply(f"**{prefix}{key}**\nUsage: {info['usage']}\n{info['desc']}")
         return
 
-    lines = [
-        f"**!{name}** — {info['usage']}\n{info['desc']}"
-        for name, info in TEMPLATE_HELP_INFO.items()
-    ]
-    await ctx.reply("\n\n".join(lines))
+    lines = []
+    for name, info in TEMPLATE_HELP_INFO.items():
+        prefix = "/" if name.startswith("list") else "!"
+        lines.append(f"**{prefix}{name}** — {info['usage']}\n{info['desc']}")
+
+    output = "\n\n".join(lines)
+    if len(output) <= 1900:
+        await ctx.reply(output)
+        return
+
+    chunk = ""
+    for block in lines:
+        candidate = f"{chunk}\n\n{block}".strip()
+        if len(candidate) > 1900:
+            await ctx.reply(chunk)
+            chunk = block
+        else:
+            chunk = candidate
+    if chunk:
+        await ctx.reply(chunk)
 
 
 @bot.tree.context_menu(name="Format Feedback")
