@@ -44,11 +44,16 @@ PUBLIC_HELP_COMMANDS = (
     "listall",
     "list",
     "listpick",
+    "invitesummary",
+    "invitesum",
+    "invitetotal",
+    "invitecheck",
     "helptemplate",
 )
 
 mongo_client: Optional[AsyncIOMotorClient] = None
 lists_col = None
+invite_archive_col = None
 
 
 def _make_unicode_map(
@@ -129,6 +134,34 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "usage": "`/listsub <list_name> <player_id>`",
         "desc": f"Subtracts/removes a player by Discord ID. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
+    "listmode": {
+        "usage": "`/listmode <list_name> <normal|invites>`",
+        "desc": f"Sets a list's mode to `invites` or `normal`. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+    },
+    "listinv": {
+        "usage": "`/listinv <add|sub|rank> <list_name> <user_id> [quantity] [rank]`",
+        "desc": f"Adds/subtracts invites or sets rank (`Demoted`, `Safe`, `Promoted`) for a user in that list. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+    },
+    "invitesummary": {
+        "usage": "`/invitesummary <list_name>`",
+        "desc": "Shows `<@id> (X Invites) (Rank) - YM` per line (5M/invite + 10M bonus at 5+ invites).",
+    },
+    "invitereset": {
+        "usage": "`/invitereset <list_name>`",
+        "desc": f"Archives everyone's current invites into storage and resets the list's active invite counts. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+    },
+    "invitetotal": {
+        "usage": "`/invitetotal`",
+        "desc": "Shows everyone who has invited people with their total invites across resets.",
+    },
+    "invitesum": {
+        "usage": "`/invitesum <list_name> <invites|pay>`",
+        "desc": "Shows total invites or total pay (including bonuses) for a list.",
+    },
+    "invitecheck": {
+        "usage": "`/invitecheck <list_name> [user_id]`",
+        "desc": "Checks a user's un-reset invites, rank, and pay in a list.",
+    },
     "listall": {
         "usage": "`/listall <lists|players> [ping]`",
         "desc": "Anyone can use: shows all lists or unique players across all lists.",
@@ -156,6 +189,35 @@ _UNARY_OPS = {
     ast.UAdd: operator.pos,
     ast.USub: operator.neg,
 }
+
+VALID_RANKS = ("Demoted", "Safe", "Promoted")
+
+
+def calculate_invite_pay_m(invites: int) -> int:
+    if invites <= 0:
+        return 0
+    pay = invites * 5
+    if invites >= 5:
+        pay += 10
+    return pay
+
+
+def normalize_invite_map(doc: dict) -> dict[str, dict]:
+    raw = doc.get("invite_data")
+    normalized: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        for uid_str, entry in raw.items():
+            if isinstance(entry, dict):
+                inv = max(0, int(entry.get("invites", 0)))
+                rank = entry.get("rank", "Safe")
+                if rank not in VALID_RANKS:
+                    rank = "Safe"
+                normalized[str(uid_str)] = {"invites": inv, "rank": rank}
+    for uid in doc.get("players", []):
+        key = str(int(uid))
+        if key not in normalized:
+            normalized[key] = {"invites": 0, "rank": "Safe"}
+    return normalized
 
 
 def normalize_math_expr(expr: str) -> str:
@@ -334,19 +396,24 @@ async def send_followup_lines(
     interaction: discord.Interaction,
     lines: list[str],
     ping: bool = True,
+    ephemeral: bool = False,
 ):
     allowed = mentions_policy(ping)
     chunk = ""
     for line in lines:
         candidate = f"{chunk}\n{line}".strip() if chunk else line
         if len(candidate) > 1900:
-            await interaction.followup.send(chunk, allowed_mentions=allowed)
+            await interaction.followup.send(
+                chunk, allowed_mentions=allowed, ephemeral=ephemeral
+            )
             chunk = line
         else:
             chunk = candidate
 
     if chunk:
-        await interaction.followup.send(chunk, allowed_mentions=allowed)
+        await interaction.followup.send(
+            chunk, allowed_mentions=allowed, ephemeral=ephemeral
+        )
 
 
 async def list_name_autocomplete(
@@ -420,10 +487,12 @@ class RemovePlayersSelect(discord.ui.Select):
             return
 
         ids_to_remove = [int(v) for v in self.values]
-        await lists_col.update_one(
-            {"_id": self.doc_id},
-            {"$pull": {"players": {"$in": ids_to_remove}}},
-        )
+        unset_fields = {f"invite_data.{uid}": "" for uid in ids_to_remove}
+        update_doc: dict = {"$pull": {"players": {"$in": ids_to_remove}}}
+        if unset_fields:
+            update_doc["$unset"] = unset_fields
+
+        await lists_col.update_one({"_id": self.doc_id}, update_doc)
 
         usernames = await resolve_usernames_bulk(ids_to_remove)
         removed_lines = [
@@ -556,7 +625,20 @@ async def build_help_response(
         if can_view_all
         else [k for k in PUBLIC_HELP_COMMANDS if k in TEMPLATE_HELP_INFO]
     )
-    slash_cmds = {"pa", "font", "ft", "math", "helptemplate"}
+    slash_cmds = {
+        "pa",
+        "font",
+        "ft",
+        "math",
+        "helptemplate",
+        "listmode",
+        "listinv",
+        "invitesummary",
+        "invitereset",
+        "invitetotal",
+        "invitesum",
+        "invitecheck",
+    }
 
     if command_name:
         key = command_name.lower().lstrip("!/")
@@ -583,15 +665,18 @@ async def build_help_response(
 
 @bot.event
 async def setup_hook():
-    global mongo_client, lists_col
+    global mongo_client, lists_col, invite_archive_col
     uri = os.getenv("MANGODB_URI") or os.getenv("MONGODB_URI")
     if uri:
         db_name = os.getenv("MONGODB_DB", "discord_lists")
         mongo_client = AsyncIOMotorClient(uri)
-        lists_col = mongo_client[db_name]["lists"]
+        db = mongo_client[db_name]
+        lists_col = db["lists"]
+        invite_archive_col = db["invite_archive"]
         await lists_col.create_index("_id")
         await lists_col.create_index("key")
-        print(f"Connected to MongoDB (db={db_name}, collection=lists).", flush=True)
+        await invite_archive_col.create_index("_id")
+        print(f"Connected to MongoDB (db={db_name}, collections=lists,invite_archive).", flush=True)
     else:
         print("WARNING: MONGODB_URI is not set; /list* commands will fail.", flush=True)
 
@@ -629,7 +714,16 @@ async def list_create(interaction: discord.Interaction, name: str):
         )
         return
 
-    await lists_col.insert_one({"_id": clean, "name": clean, "key": key, "players": []})
+    await lists_col.insert_one(
+        {
+            "_id": clean,
+            "name": clean,
+            "key": key,
+            "mode": "normal",
+            "players": [],
+            "invite_data": {},
+        }
+    )
     await interaction.response.send_message(f"Created list **{clean}**.")
 
 
@@ -669,8 +763,17 @@ async def list_rename(interaction: discord.Interaction, list_name: str, new_name
         return
 
     players = doc.get("players", [])
+    mode = doc.get("mode", "normal")
+    invite_data = doc.get("invite_data", {})
     await lists_col.insert_one(
-        {"_id": clean_new, "name": clean_new, "key": new_key, "players": players}
+        {
+            "_id": clean_new,
+            "name": clean_new,
+            "key": new_key,
+            "mode": mode,
+            "players": players,
+            "invite_data": invite_data,
+        }
     )
     await lists_col.delete_one({"_id": doc["_id"]})
     await interaction.response.send_message(
@@ -702,6 +805,399 @@ async def list_delete(interaction: discord.Interaction, list_name: str):
     label = display_list_name(doc)
     await lists_col.delete_one({"_id": doc["_id"]})
     await interaction.response.send_message(f"Deleted list **{label}**.")
+
+
+@bot.tree.command(name="listmode", description="Set a list's mode (normal or invites)")
+@app_commands.describe(list_name="Choose a list", mode="Mode for this list")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="invites", value="invites"),
+        app_commands.Choice(name="normal", value="normal"),
+    ]
+)
+async def list_mode(
+    interaction: discord.Interaction,
+    list_name: str,
+    mode: app_commands.Choice[str],
+):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to change list modes.", ephemeral=True
+        )
+        return
+
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    invite_data = normalize_invite_map(doc)
+    await lists_col.update_one(
+        {"_id": doc["_id"]},
+        {"$set": {"mode": mode.value, "invite_data": invite_data}},
+    )
+    await interaction.response.send_message(
+        f"Set **{label}** mode to **{mode.value}**."
+    )
+
+
+@bot.tree.command(name="listinv", description="Add, subtract, or rank a user's invites in a list")
+@app_commands.describe(
+    action="add, sub, or rank",
+    list_name="Choose a list",
+    user_id="User's Discord numeric ID or mention",
+    quantity="Invite amount (required for add/sub)",
+    rank="Rank (required for rank: Demoted, Safe, Promoted)",
+)
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+@app_commands.choices(
+    action=[
+        app_commands.Choice(name="add", value="add"),
+        app_commands.Choice(name="sub", value="sub"),
+        app_commands.Choice(name="rank", value="rank"),
+    ],
+    rank=[
+        app_commands.Choice(name="Demoted", value="Demoted"),
+        app_commands.Choice(name="Safe", value="Safe"),
+        app_commands.Choice(name="Promoted", value="Promoted"),
+    ],
+)
+async def list_inv(
+    interaction: discord.Interaction,
+    action: app_commands.Choice[str],
+    list_name: str,
+    user_id: str,
+    quantity: Optional[app_commands.Range[int, 1, 100000]] = None,
+    rank: Optional[app_commands.Choice[str]] = None,
+):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to manage invites.", ephemeral=True
+        )
+        return
+
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    uid = parse_discord_id(user_id)
+    if uid is None:
+        await interaction.response.send_message(
+            "Enter a valid numeric Discord user ID or mention.", ephemeral=True
+        )
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    invite_data = normalize_invite_map(doc)
+    uid_key = str(uid)
+    entry = invite_data.get(uid_key, {"invites": 0, "rank": "Safe"})
+
+    if action.value in ("add", "sub"):
+        if quantity is None:
+            await interaction.response.send_message(
+                f"Provide `quantity` when using `/listinv {action.value}`.",
+                ephemeral=True,
+            )
+            return
+        qty = int(quantity)
+        if action.value == "add":
+            entry["invites"] = int(entry["invites"]) + qty
+            await lists_col.update_one(
+                {"_id": doc["_id"]},
+                {
+                    "$addToSet": {"players": uid},
+                    "$set": {
+                        f"invite_data.{uid_key}": entry,
+                        "mode": "invites",
+                    },
+                },
+            )
+            msg = (
+                f"Added **+{qty}** invite(s) to <@{uid}> in **{label}** "
+                f"(now **{entry['invites']}** invites, rank: **{entry['rank']}**)."
+            )
+        else:
+            entry["invites"] = max(0, int(entry["invites"]) - qty)
+            await lists_col.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {f"invite_data.{uid_key}": entry}},
+            )
+            msg = (
+                f"Subtracted **-{qty}** invite(s) from <@{uid}> in **{label}** "
+                f"(now **{entry['invites']}** invites, rank: **{entry['rank']}**)."
+            )
+    else:
+        if rank is None:
+            await interaction.response.send_message(
+                "Choose a `rank` (`Demoted`, `Safe`, or `Promoted`) for `/listinv rank`.",
+                ephemeral=True,
+            )
+            return
+        entry["rank"] = rank.value
+        await lists_col.update_one(
+            {"_id": doc["_id"]},
+            {
+                "$addToSet": {"players": uid},
+                "$set": {f"invite_data.{uid_key}": entry},
+            },
+        )
+        msg = (
+            f"Set <@{uid}>'s rank in **{label}** to **{rank.value}** "
+            f"(**{entry['invites']}** invites)."
+        )
+
+    await interaction.response.send_message(
+        msg, allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
+@bot.tree.command(
+    name="invitesummary",
+    description="Show each user's invites, rank, and pay in a list",
+)
+@app_commands.describe(list_name="Choose a list")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def invite_summary(interaction: discord.Interaction, list_name: str):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    invite_data = normalize_invite_map(doc)
+    if not invite_data:
+        await interaction.response.send_message(
+            f"No invite entries found in **{label}**."
+        )
+        return
+
+    await interaction.response.defer()
+    lines: list[str] = []
+    for uid_key in sorted(invite_data.keys(), key=lambda s: int(s)):
+        entry = invite_data[uid_key]
+        invites = int(entry.get("invites", 0))
+        rank = entry.get("rank", "Safe")
+        pay_m = calculate_invite_pay_m(invites)
+        inv_label = "Invite" if invites == 1 else "Invites"
+        lines.append(f"<@{uid_key}> ({invites} {inv_label}) ({rank}) - {pay_m}M")
+
+    await send_followup_lines(interaction, lines, ping=False)
+
+
+@bot.tree.command(
+    name="invitereset",
+    description="Archive everyone's invites into storage and reset the list's balances",
+)
+@app_commands.describe(list_name="Choose a list to reset")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def invite_reset(interaction: discord.Interaction, list_name: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to reset invites.", ephemeral=True
+        )
+        return
+
+    if lists_col is None or invite_archive_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    invite_data = normalize_invite_map(doc)
+    reset_invite_data: dict[str, dict] = {}
+    archived_count = 0
+
+    for uid_key, entry in invite_data.items():
+        invites = int(entry.get("invites", 0))
+        rank = entry.get("rank", "Safe")
+        reset_invite_data[uid_key] = {"invites": 0, "rank": rank}
+        if invites > 0:
+            archived_count += 1
+            await invite_archive_col.update_one(
+                {"_id": uid_key},
+                {
+                    "$inc": {"total_invites": invites},
+                    "$set": {f"by_list.{label}": entry["invites"]},
+                },
+                upsert=True,
+            )
+            # Keep accurate per-list cumulative totals in storage:
+            archive_doc = await invite_archive_col.find_one({"_id": uid_key})
+            prev_list_total = int(
+                (archive_doc or {}).get("list_totals", {}).get(label, 0)
+            )
+            await invite_archive_col.update_one(
+                {"_id": uid_key},
+                {"$set": {f"list_totals.{label}": prev_list_total + invites}},
+            )
+
+    await lists_col.update_one(
+        {"_id": doc["_id"]},
+        {"$set": {"invite_data": reset_invite_data}},
+    )
+
+    await interaction.response.send_message(
+        f"Reset invites for **{label}** and archived **{archived_count}** user(s) into storage."
+    )
+
+
+@bot.tree.command(
+    name="invitetotal",
+    description="Show everyone who has invited people with their total invites",
+)
+async def invite_total(interaction: discord.Interaction):
+    if lists_col is None or invite_archive_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    await interaction.response.defer()
+    totals: dict[str, int] = {}
+
+    async for arch in invite_archive_col.find({}):
+        uid_key = str(arch["_id"])
+        totals[uid_key] = totals.get(uid_key, 0) + int(arch.get("total_invites", 0))
+
+    async for doc in lists_col.find({}):
+        invite_data = normalize_invite_map(doc)
+        for uid_key, entry in invite_data.items():
+            inv = int(entry.get("invites", 0))
+            if inv > 0:
+                totals[uid_key] = totals.get(uid_key, 0) + inv
+
+    non_zero = [(uid, inv) for uid, inv in totals.items() if inv > 0]
+    if not non_zero:
+        await interaction.followup.send("No users with invites found yet.")
+        return
+
+    non_zero.sort(key=lambda pair: (-pair[1], int(pair[0])))
+    lines = [
+        f"<@{uid}> — **{inv}** total {'invite' if inv == 1 else 'invites'}"
+        for uid, inv in non_zero
+    ]
+    await send_followup_lines(interaction, lines, ping=False)
+
+
+@bot.tree.command(
+    name="invitesum",
+    description="Show the total invites or total pay (including bonuses) for a list",
+)
+@app_commands.describe(
+    list_name="Choose a list",
+    metric="Sum invites or pay",
+)
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+@app_commands.choices(
+    metric=[
+        app_commands.Choice(name="invites", value="invites"),
+        app_commands.Choice(name="pay", value="pay"),
+    ]
+)
+async def invite_sum(
+    interaction: discord.Interaction,
+    list_name: str,
+    metric: app_commands.Choice[str],
+):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    invite_data = normalize_invite_map(doc)
+    total_invites = sum(int(e.get("invites", 0)) for e in invite_data.values())
+    total_pay_m = sum(
+        calculate_invite_pay_m(int(e.get("invites", 0))) for e in invite_data.values()
+    )
+
+    if metric.value == "invites":
+        await interaction.response.send_message(
+            f"**{label}** total invites: **{total_invites}**"
+        )
+    else:
+        await interaction.response.send_message(
+            f"**{label}** total pay (bonuses included): **{total_pay_m}M**"
+        )
+
+
+@bot.tree.command(
+    name="invitecheck",
+    description="Check a user's un-reset invites, rank, and pay in a list",
+)
+@app_commands.describe(
+    list_name="Choose a list",
+    user_id="Discord user ID or mention (defaults to you)",
+)
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def invite_check(
+    interaction: discord.Interaction,
+    list_name: str,
+    user_id: Optional[str] = None,
+):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    target_id = interaction.user.id
+    if user_id:
+        parsed = parse_discord_id(user_id)
+        if parsed is None:
+            await interaction.response.send_message(
+                "Enter a valid numeric Discord user ID or mention.", ephemeral=True
+            )
+            return
+        target_id = parsed
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    invite_data = normalize_invite_map(doc)
+    entry = invite_data.get(str(target_id), {"invites": 0, "rank": "Safe"})
+    invites = int(entry.get("invites", 0))
+    rank = entry.get("rank", "Safe")
+    pay_m = calculate_invite_pay_m(invites)
+
+    await interaction.response.send_message(
+        f"<@{target_id}> in **{label}**: **{invites}** invites | Rank: **{rank}** | Pay: **{pay_m}M**",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 
 @bot.tree.command(name="listadd", description="Add a Discord player ID to a list")
@@ -743,7 +1239,14 @@ async def list_add(interaction: discord.Interaction, player_id: str, list_name: 
         )
         return
 
-    await lists_col.update_one({"_id": doc["_id"]}, {"$addToSet": {"players": uid}})
+    await lists_col.update_one(
+        {"_id": doc["_id"]},
+        {
+            "$addToSet": {"players": uid},
+            "$setOnInsert": {},
+            "$set": {f"invite_data.{uid}": doc.get("invite_data", {}).get(str(uid), {"invites": 0, "rank": "Safe"})},
+        },
+    )
     uname = await resolve_username(uid)
     await interaction.response.send_message(
         f"Added <@{uid}> (@{uname}) to **{label}**.",
@@ -838,7 +1341,13 @@ async def list_sub(interaction: discord.Interaction, list_name: str, player_id: 
         )
         return
 
-    await lists_col.update_one({"_id": doc["_id"]}, {"$pull": {"players": uid}})
+    await lists_col.update_one(
+        {"_id": doc["_id"]},
+        {
+            "$pull": {"players": uid},
+            "$unset": {f"invite_data.{uid}": ""},
+        },
+    )
     uname = await resolve_username(uid)
     await interaction.response.send_message(
         f"Removed <@{uid}> (@{uname}) from **{label}**.",
@@ -881,7 +1390,7 @@ async def list_all(
             await interaction.followup.send("No lists found.")
             return
         lines = [
-            f"• **{display_list_name(doc)}** ({len(set(doc.get('players', [])))} players)"
+            f"• **{display_list_name(doc)}** [{doc.get('mode', 'normal')}] ({len(set(doc.get('players', [])))} players)"
             for doc in docs
         ]
         await send_followup_lines(interaction, lines, ping=False)
