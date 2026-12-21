@@ -5,6 +5,7 @@ import operator
 import os
 import random
 import re
+import traceback
 from typing import Optional
 from aiohttp import web
 import discord
@@ -56,6 +57,8 @@ invite_archive_col = None
 
 _LIST_CACHE_NAMES: list[str] = []
 _LIST_CACHE_TS: float = 0.0
+_USERNAME_CACHE: dict[int, tuple[str, float]] = {}
+_ROLE_CACHE: dict[int, tuple[bool, float]] = {}
 
 
 def invalidate_list_cache():
@@ -159,7 +162,7 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     },
     "listsummary": {
         "usage": "`/listsummary <list_name>`",
-        "desc": "Outputs a copy-pasteable summary grouped by rank: `(user) [X Invites] [Rank] - YM` with optional details.",
+        "desc": "Outputs a copy-pasteable summary grouped by rank: `<@id> [X Invites] [Rank] - YM` with optional details.",
     },
     "invitesummary": {
         "usage": "`/invitesummary <list_name>`",
@@ -238,7 +241,10 @@ def normalize_invite_map(doc: dict) -> dict[str, dict]:
                     "details": details,
                 }
     for uid in doc.get("players", []):
-        key = str(int(uid))
+        try:
+            key = str(int(uid))
+        except Exception:
+            continue
         if key not in normalized:
             normalized[key] = {"invites": 0, "rank": "Safe", "details": ""}
     return normalized
@@ -296,6 +302,11 @@ def evaluate_pemdas(expr: str) -> tuple[str, str]:
 
 
 async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild] = None) -> bool:
+    now = asyncio.get_running_loop().time()
+    cached = _ROLE_CACHE.get(user.id)
+    if cached and (now - cached[1]) < 30.0:
+        return cached[0]
+
     guilds_to_check: list[discord.Guild] = []
     if guild is not None:
         guilds_to_check.append(guild)
@@ -305,14 +316,21 @@ async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild]
 
     for g in guilds_to_check:
         member = g.get_member(user.id)
-        if member is None:
-            try:
-                member = await asyncio.wait_for(g.fetch_member(user.id), timeout=2.0)
-            except Exception:
-                member = None
         if member and any(role.id == ALLOWED_MODIFY_ROLE_ID for role in member.roles):
+            _ROLE_CACHE[user.id] = (True, now)
             return True
 
+    # Single bounded REST fallback only if not cached in any guild
+    for g in guilds_to_check[:2]:
+        try:
+            member = await asyncio.wait_for(g.fetch_member(user.id), timeout=1.5)
+        except Exception:
+            member = None
+        if member and any(role.id == ALLOWED_MODIFY_ROLE_ID for role in member.roles):
+            _ROLE_CACHE[user.id] = (True, now)
+            return True
+
+    _ROLE_CACHE[user.id] = (False, now)
     return False
 
 
@@ -366,25 +384,36 @@ def _cached_username_sync(user_id: int) -> str:
         member = guild.get_member(user_id)
         if member:
             return member.name
+    entry = _USERNAME_CACHE.get(user_id)
+    if entry:
+        return entry[0]
     return str(user_id)
 
 
 async def resolve_username(user_id: int) -> str:
-    member_cache = bot.get_user(user_id)
-    if member_cache:
-        return member_cache.name
+    now = asyncio.get_running_loop().time()
+    cached = bot.get_user(user_id)
+    if cached:
+        _USERNAME_CACHE[user_id] = (cached.name, now)
+        return cached.name
     for guild in bot.guilds:
         member = guild.get_member(user_id)
         if member:
+            _USERNAME_CACHE[user_id] = (member.name, now)
             return member.name
+    entry = _USERNAME_CACHE.get(user_id)
+    if entry and (now - entry[1]) < 300.0:
+        return entry[0]
     try:
-        user = await asyncio.wait_for(bot.fetch_user(user_id), timeout=2.5)
+        user = await asyncio.wait_for(bot.fetch_user(user_id), timeout=1.5)
+        _USERNAME_CACHE[user_id] = (user.name, now)
         return user.name
     except Exception:
         return str(user_id)
 
 
 async def resolve_usernames_bulk(user_ids: list[int]) -> dict[int, str]:
+    now = asyncio.get_running_loop().time()
     resolved: dict[int, str] = {}
     missing: list[int] = []
 
@@ -392,6 +421,7 @@ async def resolve_usernames_bulk(user_ids: list[int]) -> dict[int, str]:
         cached = bot.get_user(uid)
         if cached:
             resolved[uid] = cached.name
+            _USERNAME_CACHE[uid] = (cached.name, now)
             continue
 
         found_name = None
@@ -403,20 +433,28 @@ async def resolve_usernames_bulk(user_ids: list[int]) -> dict[int, str]:
 
         if found_name:
             resolved[uid] = found_name
+            _USERNAME_CACHE[uid] = (found_name, now)
         else:
-            missing.append(uid)
+            entry = _USERNAME_CACHE.get(uid)
+            if entry and (now - entry[1]) < 300.0:
+                resolved[uid] = entry[0]
+            else:
+                missing.append(uid)
 
     async def _fetch_one(uid: int) -> tuple[int, str]:
         try:
-            user = await asyncio.wait_for(bot.fetch_user(uid), timeout=2.5)
+            user = await asyncio.wait_for(bot.fetch_user(uid), timeout=1.5)
+            _USERNAME_CACHE[uid] = (user.name, now)
             return uid, user.name
         except Exception:
             return uid, str(uid)
 
     if missing:
-        fetched = await asyncio.gather(*(_fetch_one(uid) for uid in missing))
+        fetched = await asyncio.gather(*(_fetch_one(uid) for uid in missing[:25]))
         for uid, uname in fetched:
             resolved[uid] = uname
+        for uid in missing[25:]:
+            resolved[uid] = str(uid)
 
     return resolved
 
@@ -754,13 +792,45 @@ async def build_help_response(
     return (None, lines)
 
 
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction, error: app_commands.AppCommandError
+):
+    cmd_name = interaction.command.name if interaction.command else "unknown"
+    print(f"[AppCommandError] /{cmd_name}: {type(error).__name__}: {error}", flush=True)
+    traceback.print_exception(type(error), error, error.__traceback__)
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(
+                "Command hit an error — check Render logs.", ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                "Command hit an error — check Render logs.", ephemeral=True
+            )
+    except Exception:
+        pass
+
+
+@bot.event
+async def on_error(event_method: str, *args, **kwargs):
+    print(f"[BotError] in {event_method}", flush=True)
+    traceback.print_exc()
+
+
 @bot.event
 async def setup_hook():
     global mongo_client, lists_col, invite_archive_col
     uri = os.getenv("MANGODB_URI") or os.getenv("MONGODB_URI")
     if uri:
         db_name = os.getenv("MONGODB_DB", "discord_lists")
-        mongo_client = AsyncIOMotorClient(uri)
+        mongo_client = AsyncIOMotorClient(
+            uri,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            socketTimeoutMS=10000,
+            maxPoolSize=20,
+        )
         db = mongo_client[db_name]
         lists_col = db["lists"]
         invite_archive_col = db["invite_archive"]
