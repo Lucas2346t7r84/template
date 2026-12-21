@@ -54,7 +54,7 @@ TTF_FONTS: dict[str, str] = {
 TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     "ft": {
         "usage": "Reply to a message -> `!ft`",
-        "desc": "Turns `@username` or `<@ID>` lines into a copyable feedback template with `- ` bullet lines, swapping in `<@ID>` pings when matched from shared servers or `MANUAL_IDS`.",
+        "desc": "Reads every `@username` (or `<@ID>`) line, turns shared server members or `MANUAL_IDS` into real `<@ID>` pings, and outputs a copyable bulleted feedback template.",
     },
     "pa": {
         "usage": "Reply to a message -> `!pa`",
@@ -62,7 +62,11 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     },
     "font": {
         "usage": "Reply to a message -> `!font <style>`",
-        "desc": "Converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or renders a PNG image if a matching `.ttf` file is in `fonts/` (`comic sans ms`, `comic sans`, `comic`).",
+        "desc": "Converts the replied message into a Unicode font style (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or renders a PNG if a matching `.ttf` file is in `fonts/`.",
+    },
+    "helptemplate": {
+        "usage": "`!helptemplate` or `!helptemplate <command>`",
+        "desc": "Shows all template bot commands or explains what a specific `!command` does.",
     },
 }
 
@@ -237,9 +241,8 @@ async def help_template(ctx: commands.Context, command_name: str | None = None):
         key = command_name.lower().lstrip("!")
         info = TEMPLATE_HELP_INFO.get(key)
         if not info:
-            available = ", ".join(f"!{k}" for k in TEMPLATE_HELP_INFO)
             await ctx.reply(
-                f"Unknown command `{command_name}`. Available: {available}.",
+                f"Unknown command `{command_name}`. Try `!helptemplate` to see all commands.",
                 delete_after=8,
             )
             return
@@ -292,25 +295,8 @@ async def main():
         raise RuntimeError("Missing DISCORD_TOKEN environment variable.")
 
     await start_health_server()
-
-    backoff = 60
     async with bot:
-        while True:
-            try:
-                print("Attempting Discord login...")
-                await bot.start(token)
-                break
-            except discord.HTTPException as exc:
-                print(f"Discord HTTPException status={exc.status}: {exc}")
-                if exc.status == 429:
-                    print(f"Rate limited by Discord (429). Sleeping {backoff}s...")
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 900)
-                else:
-                    await asyncio.sleep(30)
-            except Exception as exc:
-                print(f"Unexpected login error: {type(exc).__name__}: {exc}")
-                await asyncio.sleep(30)
+        await bot.start(token)
 
 
 if __name__ == "__main__":
