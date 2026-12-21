@@ -17,16 +17,14 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 
-DM_CONTEXTS = discord.AppCommandContext(
+DM_CONTEXTS = app_commands.AppCommandContext(
     guild=True, dm_channel=True, private_channel=True
 )
-DM_INSTALLS = discord.AppInstallationType(guild=True, user=True)
+DM_INSTALLS = app_commands.AppInstallationType(guild=True, user=True)
 
 bot = commands.Bot(
     command_prefix="!",
     intents=intents,
-    allowed_contexts=DM_CONTEXTS,
-    allowed_installs=DM_INSTALLS,
 )
 
 # Optional fallback mappings if someone isn't in any shared server:
@@ -147,8 +145,8 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "desc": "Shows `<@id> (X Invites) (Rank) - YM` per line (5M/invite + 10M bonus at 5+ invites).",
     },
     "invitereset": {
-        "usage": "`/invitereset <list_name>`",
-        "desc": f"Archives everyone's current invites into storage and resets the list's active invite counts. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "usage": "`/invitereset <list_name|all> [person]`",
+        "desc": f"Archives invites into storage and resets invite balances (and pay) to 0 for a list, all lists, or one person. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "invitetotal": {
         "usage": "`/invitetotal`",
@@ -680,6 +678,12 @@ async def setup_hook():
     else:
         print("WARNING: MONGODB_URI is not set; /list* commands will fail.", flush=True)
 
+    for cmd in bot.tree.get_commands():
+        if hasattr(cmd, "allowed_contexts"):
+            cmd.allowed_contexts = DM_CONTEXTS
+        if hasattr(cmd, "allowed_installs"):
+            cmd.allowed_installs = DM_INSTALLS
+
     await bot.tree.sync()
 
 
@@ -1007,11 +1011,18 @@ async def invite_summary(interaction: discord.Interaction, list_name: str):
 
 @bot.tree.command(
     name="invitereset",
-    description="Archive everyone's invites into storage and reset the list's balances",
+    description="Archive invites into storage and reset invite balances (and pay) to 0",
 )
-@app_commands.describe(list_name="Choose a list to reset")
-@app_commands.autocomplete(list_name=list_name_autocomplete)
-async def invite_reset(interaction: discord.Interaction, list_name: str):
+@app_commands.describe(
+    list_name="Choose a list or 'all'",
+    person="Optional: Discord user ID or mention to reset only that person",
+)
+@app_commands.autocomplete(list_name=list_pick_autocomplete)
+async def invite_reset(
+    interaction: discord.Interaction,
+    list_name: str,
+    person: Optional[str] = None,
+):
     if not await has_modify_role(interaction.user, interaction.guild):
         await interaction.response.send_message(
             "You don't have the required role to reset invites.", ephemeral=True
@@ -1022,50 +1033,79 @@ async def invite_reset(interaction: discord.Interaction, list_name: str):
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
 
-    doc = await find_list_doc(list_name)
-    if not doc:
-        await interaction.response.send_message(
-            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
-        )
+    target_uid: Optional[int] = None
+    if person:
+        target_uid = parse_discord_id(person)
+        if target_uid is None:
+            await interaction.response.send_message(
+                "Enter a valid numeric Discord user ID or mention for `person`.",
+                ephemeral=True,
+            )
+            return
+
+    if normalize_list_key(list_name) == "all":
+        docs = [doc async for doc in lists_col.find({})]
+        scope_label = "all lists"
+    else:
+        doc = await find_list_doc(list_name)
+        if not doc:
+            await interaction.response.send_message(
+                f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+            )
+            return
+        docs = [doc]
+        scope_label = f"**{display_list_name(doc)}**"
+
+    if not docs:
+        await interaction.response.send_message("No lists found.")
         return
 
-    label = display_list_name(doc)
-    invite_data = normalize_invite_map(doc)
-    reset_invite_data: dict[str, dict] = {}
-    archived_count = 0
+    archived_entries = 0
+    for doc in docs:
+        label = display_list_name(doc)
+        invite_data = normalize_invite_map(doc)
+        updated_invite_data = dict(invite_data)
 
-    for uid_key, entry in invite_data.items():
-        invites = int(entry.get("invites", 0))
-        rank = entry.get("rank", "Safe")
-        reset_invite_data[uid_key] = {"invites": 0, "rank": rank}
-        if invites > 0:
-            archived_count += 1
-            await invite_archive_col.update_one(
-                {"_id": uid_key},
-                {
-                    "$inc": {"total_invites": invites},
-                    "$set": {f"by_list.{label}": entry["invites"]},
-                },
-                upsert=True,
-            )
-            # Keep accurate per-list cumulative totals in storage:
-            archive_doc = await invite_archive_col.find_one({"_id": uid_key})
-            prev_list_total = int(
-                (archive_doc or {}).get("list_totals", {}).get(label, 0)
-            )
-            await invite_archive_col.update_one(
-                {"_id": uid_key},
-                {"$set": {f"list_totals.{label}": prev_list_total + invites}},
-            )
+        keys_to_reset = (
+            [str(target_uid)] if target_uid is not None else list(invite_data.keys())
+        )
 
-    await lists_col.update_one(
-        {"_id": doc["_id"]},
-        {"$set": {"invite_data": reset_invite_data}},
-    )
+        for uid_key in keys_to_reset:
+            if uid_key not in invite_data:
+                continue
+            entry = invite_data[uid_key]
+            invites = int(entry.get("invites", 0))
+            rank = entry.get("rank", "Safe")
+            updated_invite_data[uid_key] = {"invites": 0, "rank": rank}
+            if invites > 0:
+                archived_entries += 1
+                archive_doc = await invite_archive_col.find_one({"_id": uid_key})
+                prev_list_total = int(
+                    (archive_doc or {}).get("list_totals", {}).get(label, 0)
+                )
+                await invite_archive_col.update_one(
+                    {"_id": uid_key},
+                    {
+                        "$inc": {"total_invites": invites},
+                        "$set": {f"list_totals.{label}": prev_list_total + invites},
+                    },
+                    upsert=True,
+                )
 
-    await interaction.response.send_message(
-        f"Reset invites for **{label}** and archived **{archived_count}** user(s) into storage."
-    )
+        await lists_col.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"invite_data": updated_invite_data}},
+        )
+
+    if target_uid is not None:
+        await interaction.response.send_message(
+            f"Reset <@{target_uid}>'s invites (and pay) to **0** / **0M** in {scope_label} and archived **{archived_entries}** non-zero record(s).",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    else:
+        await interaction.response.send_message(
+            f"Reset invites (and pay) to **0** / **0M** for {scope_label} and archived **{archived_entries}** non-zero record(s)."
+        )
 
 
 @bot.tree.command(
@@ -1243,8 +1283,11 @@ async def list_add(interaction: discord.Interaction, player_id: str, list_name: 
         {"_id": doc["_id"]},
         {
             "$addToSet": {"players": uid},
-            "$setOnInsert": {},
-            "$set": {f"invite_data.{uid}": doc.get("invite_data", {}).get(str(uid), {"invites": 0, "rank": "Safe"})},
+            "$set": {
+                f"invite_data.{uid}": doc.get("invite_data", {}).get(
+                    str(uid), {"invites": 0, "rank": "Safe"}
+                )
+            },
         },
     )
     uname = await resolve_username(uid)
