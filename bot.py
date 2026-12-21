@@ -2,9 +2,12 @@ import asyncio
 from io import BytesIO
 import os
 import re
+from typing import Optional
 from aiohttp import web
 import discord
+from discord import app_commands
 from discord.ext import commands
+from motor.motor_asyncio import AsyncIOMotorClient
 from PIL import Image, ImageDraw, ImageFont
 
 intents = discord.Intents.default()
@@ -14,8 +17,10 @@ intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 # Optional fallback mappings if someone isn't in any shared server:
-# MANUAL_IDS = {"alice": 111111111111111111}
 MANUAL_IDS: dict[str, int] = {}
+
+mongo_client: Optional[AsyncIOMotorClient] = None
+lists_col = None
 
 
 def _make_unicode_map(
@@ -65,6 +70,88 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "desc": "Converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or renders a PNG image if a matching `.ttf` file is in `fonts/` (`comic sans ms`, `comic sans`, `comic`).",
     },
 }
+
+
+def normalize_list_name(name: str) -> str:
+    return " ".join(name.strip().lower().split())
+
+
+def parse_discord_id(raw: str) -> Optional[int]:
+    cleaned = raw.strip()
+    match = re.fullmatch(r"<?@?!?(\d{15,22})>?", cleaned)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+async def resolve_username(user_id: int) -> str:
+    member_cache = bot.get_user(user_id)
+    if member_cache:
+        return member_cache.name
+    for guild in bot.guilds:
+        member = guild.get_member(user_id)
+        if member:
+            return member.name
+    try:
+        user = await bot.fetch_user(user_id)
+        return user.name
+    except Exception:
+        return str(user_id)
+
+
+async def list_name_autocomplete(
+    _interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    if lists_col is None:
+        return []
+    q = normalize_list_name(current)
+    cursor = lists_col.find({}, {"_id": 1}).sort("_id", 1).limit(25)
+    names: list[str] = []
+    async for doc in cursor:
+        name = str(doc["_id"])
+        if not q or q in name:
+            names.append(name)
+    return [app_commands.Choice(name=n, value=n) for n in names[:25]]
+
+
+class RemovePlayersSelect(discord.ui.Select):
+    def __init__(self, list_name: str, options: list[discord.SelectOption]):
+        self.list_name = list_name
+        super().__init__(
+            placeholder=f"Select people to remove from '{list_name}'...",
+            min_values=1,
+            max_values=min(len(options), 25),
+            options=options[:25],
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if lists_col is None:
+            await interaction.response.send_message(
+                "MongoDB is not connected.", ephemeral=True
+            )
+            return
+
+        ids_to_remove = [int(v) for v in self.values]
+        await lists_col.update_one(
+            {"_id": self.list_name},
+            {"$pull": {"players": {"$in": ids_to_remove}}},
+        )
+
+        removed_lines = []
+        for uid in ids_to_remove:
+            uname = await resolve_username(uid)
+            removed_lines.append(f"<@{uid}> (@{uname})")
+
+        await interaction.response.edit_message(
+            content=f"Removed from **{self.list_name}**:\n" + "\n".join(removed_lines),
+            view=None,
+        )
+
+
+class RemovePlayersView(discord.ui.View):
+    def __init__(self, list_name: str, options: list[discord.SelectOption]):
+        super().__init__(timeout=120)
+        self.add_item(RemovePlayersSelect(list_name, options))
 
 
 def build_feedback_template(
@@ -143,12 +230,221 @@ def render_text_image(text: str, font_path: str) -> BytesIO:
 
 @bot.event
 async def setup_hook():
+    global mongo_client, lists_col
+    uri = os.getenv("MONGODB_URI")
+    if uri:
+        db_name = os.getenv("MONGODB_DB", "discord_lists")
+        mongo_client = AsyncIOMotorClient(uri)
+        lists_col = mongo_client[db_name]["lists"]
+        await lists_col.create_index("_id")
+        print("Connected to MongoDB.", flush=True)
+    else:
+        print("WARNING: MONGODB_URI is not set; /list* commands will fail.", flush=True)
+
     await bot.tree.sync()
 
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    print(f"Logged in as {bot.user} (ID: {bot.user.id})", flush=True)
+
+
+@bot.tree.command(name="listcreate", description="Create a new player list")
+@app_commands.describe(name="Name of the list")
+async def list_create(interaction: discord.Interaction, name: str):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    clean = normalize_list_name(name)
+    if not clean:
+        await interaction.response.send_message("Provide a valid list name.", ephemeral=True)
+        return
+
+    existing = await lists_col.find_one({"_id": clean})
+    if existing:
+        await interaction.response.send_message(
+            f"List **{clean}** already exists.", ephemeral=True
+        )
+        return
+
+    await lists_col.insert_one({"_id": clean, "players": []})
+    await interaction.response.send_message(f"Created list **{clean}**.")
+
+
+@bot.tree.command(name="listdelete", description="Delete an existing list")
+@app_commands.describe(list_name="Choose a list to delete")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def list_delete(interaction: discord.Interaction, list_name: str):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    clean = normalize_list_name(list_name)
+    result = await lists_col.delete_one({"_id": clean})
+    if result.deleted_count == 0:
+        await interaction.response.send_message(f"List **{clean}** not found.", ephemeral=True)
+        return
+
+    await interaction.response.send_message(f"Deleted list **{clean}**.")
+
+
+@bot.tree.command(name="listadd", description="Add a Discord player ID to a list")
+@app_commands.describe(player_id="Player's Discord numeric ID", list_name="Target list")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def list_add(interaction: discord.Interaction, player_id: str, list_name: str):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    uid = parse_discord_id(player_id)
+    if uid is None:
+        await interaction.response.send_message(
+            "Enter a valid numeric Discord user ID.", ephemeral=True
+        )
+        return
+
+    clean = normalize_list_name(list_name)
+    doc = await lists_col.find_one({"_id": clean})
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{clean}** does not exist. Create it with `/listcreate`.", ephemeral=True
+        )
+        return
+
+    if uid in doc.get("players", []):
+        uname = await resolve_username(uid)
+        await interaction.response.send_message(
+            f"<@{uid}> (@{uname}) is already in **{clean}**.", ephemeral=True
+        )
+        return
+
+    await lists_col.update_one({"_id": clean}, {"$addToSet": {"players": uid}})
+    uname = await resolve_username(uid)
+    await interaction.response.send_message(f"Added <@{uid}> (@{uname}) to **{clean}**.")
+
+
+@bot.tree.command(name="listremove", description="Open a menu to remove people from a list")
+@app_commands.describe(list_name="Choose a list")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def list_remove(interaction: discord.Interaction, list_name: str):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    clean = normalize_list_name(list_name)
+    doc = await lists_col.find_one({"_id": clean})
+    if not doc:
+        await interaction.response.send_message(f"List **{clean}** not found.", ephemeral=True)
+        return
+
+    players: list[int] = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
+    if not players:
+        await interaction.response.send_message(
+            f"List **{clean}** has no players to remove.", ephemeral=True
+        )
+        return
+
+    options: list[discord.SelectOption] = []
+    for uid in players[:25]:
+        uname = await resolve_username(uid)
+        options.append(
+            discord.SelectOption(
+                label=f"@{uname}"[:100],
+                description=f"ID: {uid}"[:100],
+                value=str(uid),
+            )
+        )
+
+    await interaction.response.send_message(
+        f"Choose who to remove from **{clean}**:",
+        view=RemovePlayersView(clean, options),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="listall", description="Show all lists or all unique players")
+@app_commands.describe(view="Show lists or combined deduplicated players")
+@app_commands.choices(
+    view=[
+        app_commands.Choice(name="lists", value="lists"),
+        app_commands.Choice(name="players", value="players"),
+    ]
+)
+async def list_all(interaction: discord.Interaction, view: app_commands.Choice[str]):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    cursor = lists_col.find({}).sort("_id", 1)
+    docs = [doc async for doc in cursor]
+
+    if view.value == "lists":
+        if not docs:
+            await interaction.response.send_message("No lists found.")
+            return
+        lines = [
+            f"• **{doc['_id']}** ({len(set(doc.get('players', [])))} players)"
+            for doc in docs
+        ]
+        await interaction.response.send_message("\n".join(lines))
+        return
+
+    unique_ids: list[int] = []
+    seen: set[int] = set()
+    for doc in docs:
+        for uid in doc.get("players", []):
+            uid_int = int(uid)
+            if uid_int not in seen:
+                seen.add(uid_int)
+                unique_ids.append(uid_int)
+
+    if not unique_ids:
+        await interaction.response.send_message("No players found across any lists.")
+        return
+
+    lines = []
+    for uid in unique_ids:
+        uname = await resolve_username(uid)
+        lines.append(f"<@{uid}> @{uname}")
+
+    await interaction.response.send_message("\n".join(lines))
+
+
+@bot.tree.command(name="list", description="Show everyone in a list with pings and usernames")
+@app_commands.describe(list_name="Choose a list", show="Display mode")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+@app_commands.choices(
+    show=[
+        app_commands.Choice(name="people", value="people"),
+    ]
+)
+async def list_show(
+    interaction: discord.Interaction,
+    list_name: str,
+    show: app_commands.Choice[str],
+):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    clean = normalize_list_name(list_name)
+    doc = await lists_col.find_one({"_id": clean})
+    if not doc:
+        await interaction.response.send_message(f"List **{clean}** not found.", ephemeral=True)
+        return
+
+    players: list[int] = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
+    if not players:
+        await interaction.response.send_message(f"List **{clean}** is empty.")
+        return
+
+    lines = []
+    for uid in players:
+        uname = await resolve_username(uid)
+        lines.append(f"<@{uid}> @{uname}")
+
+    await interaction.response.send_message("\n".join(lines))
 
 
 @bot.command(name="ft")
@@ -297,19 +593,21 @@ async def main():
     async with bot:
         while True:
             try:
-                print("Attempting Discord login...")
+                print("Attempting Discord login...", flush=True)
                 await bot.start(token)
                 break
             except discord.HTTPException as exc:
-                print(f"Discord HTTPException status={exc.status}: {exc}")
+                print(f"Discord HTTPException status={exc.status}: {exc}", flush=True)
                 if exc.status == 429:
-                    print(f"Rate limited by Discord (429). Sleeping {backoff}s...")
+                    print(f"Rate limited by Discord (429). Sleeping {backoff}s...", flush=True)
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 900)
                 else:
                     await asyncio.sleep(30)
             except Exception as exc:
-                print(f"Unexpected login error: {type(exc).__name__}: {exc}")
+                print(
+                    f"Unexpected login error: {type(exc).__name__}: {exc}", flush=True
+                )
                 await asyncio.sleep(30)
 
 
