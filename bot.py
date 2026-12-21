@@ -86,8 +86,8 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "desc": "Opens a pop-up dropdown menu so you can pick one or more players to remove from that list.",
     },
     "listsub": {
-        "usage": "`/listsub <list_name> <player>`",
-        "desc": "Subtracts/removes a single player from the chosen list using autocomplete options from that list.",
+        "usage": "`/listsub <list_name> <player_id>`",
+        "desc": "Subtracts/removes a player from the chosen list by pasting their Discord numeric ID (or mention).",
     },
     "listall": {
         "usage": "`/listall <lists|players>`",
@@ -140,35 +140,6 @@ async def list_name_autocomplete(
         if not q or q in name:
             names.append(name)
     return [app_commands.Choice(name=n, value=n) for n in names[:25]]
-
-
-async def list_player_autocomplete(
-    interaction: discord.Interaction, current: str
-) -> list[app_commands.Choice[str]]:
-    if lists_col is None:
-        return []
-    raw_list = getattr(interaction.namespace, "list_name", "")
-    clean = normalize_list_name(str(raw_list))
-    if not clean:
-        return []
-
-    doc = await lists_col.find_one({"_id": clean}, {"players": 1})
-    if not doc:
-        return []
-
-    q = current.strip().lower()
-    players: list[int] = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
-    choices: list[app_commands.Choice[str]] = []
-
-    for uid in players:
-        uname = await resolve_username(uid)
-        label = f"@{uname} ({uid})"
-        if not q or q in label.lower() or q in str(uid):
-            choices.append(app_commands.Choice(name=label[:100], value=str(uid)))
-        if len(choices) >= 25:
-            break
-
-    return choices
 
 
 class RemovePlayersSelect(discord.ui.Select):
@@ -421,22 +392,22 @@ async def list_remove(interaction: discord.Interaction, list_name: str):
     )
 
 
-@bot.tree.command(name="listsub", description="Subtract a specific player from a list")
+@bot.tree.command(name="listsub", description="Subtract a player from a list using their Discord ID")
 @app_commands.describe(
     list_name="Choose a list",
-    player="Choose a player from that list",
+    player_id="Player's Discord numeric ID (or mention)",
 )
-@app_commands.autocomplete(list_name=list_name_autocomplete, player=list_player_autocomplete)
-async def list_sub(interaction: discord.Interaction, list_name: str, player: str):
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def list_sub(interaction: discord.Interaction, list_name: str, player_id: str):
     if lists_col is None:
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
 
     clean = normalize_list_name(list_name)
-    uid = parse_discord_id(player)
+    uid = parse_discord_id(player_id)
     if uid is None:
         await interaction.response.send_message(
-            "Choose a valid player option from the autocomplete list.", ephemeral=True
+            "Enter a valid numeric Discord user ID.", ephemeral=True
         )
         return
 
