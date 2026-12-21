@@ -1,6 +1,7 @@
 import asyncio
 from io import BytesIO
 import os
+import random
 import re
 from typing import Optional
 from aiohttp import web
@@ -22,8 +23,8 @@ MANUAL_IDS: dict[str, int] = {}
 # Only members with this role ID in a guild shared with the bot can modify lists/format feedback:
 ALLOWED_MODIFY_ROLE_ID = 1584370629547917403
 
-# Commands shown to users without ALLOWED_MODIFY_ROLE_ID in !helptemplate:
-PUBLIC_HELP_COMMANDS = ("ft", "pa", "font", "listall", "list")
+# Commands shown to users without ALLOWED_MODIFY_ROLE_ID in !helptemplate / /helptemplate:
+PUBLIC_HELP_COMMANDS = ("ft", "pa", "font", "listall", "list", "listpick", "helptemplate")
 
 mongo_client: Optional[AsyncIOMotorClient] = None
 lists_col = None
@@ -64,16 +65,20 @@ TTF_FONTS: dict[str, str] = {
 
 TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     "ft": {
-        "usage": "Reply to a message -> `!ft`",
-        "desc": "Turns `@username` or `<@ID>` lines into a copyable feedback template with `- ` bullet lines.",
+        "usage": "Reply -> `!ft` or `/ft <text>` (or Apps -> Format Feedback)",
+        "desc": f"Turns `@username` or `<@ID>` lines into a copyable feedback template. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "pa": {
-        "usage": "Reply to a message -> `!pa`",
-        "desc": "Counts how many non-empty lines/people are in the list you replied to.",
+        "usage": "Reply -> `!pa [all|no_extras]` or `/pa <mode> <text>` (or Apps menu)",
+        "desc": "Counts pings/people in a message. `all` counts every ping/entry; `no_extras` ignores duplicate pings.",
     },
     "font": {
-        "usage": "Reply to a message -> `!font <style>`",
+        "usage": "Reply -> `!font <style>` or `/font <style> <text>`",
         "desc": "Converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or PNG image.",
+    },
+    "helptemplate": {
+        "usage": "`!helptemplate [command]` or `/helptemplate [command]`",
+        "desc": "Shows available commands (filtered by role unless you have the modify role).",
     },
     "listcreate": {
         "usage": "`/listcreate <name>`",
@@ -106,6 +111,10 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     "list": {
         "usage": "`/list <list_name> <people> [ping]`",
         "desc": "Anyone can use: lists everyone in the chosen list as `<@id> @username`.",
+    },
+    "listpick": {
+        "usage": "`/listpick <list_name|all> <quantity>`",
+        "desc": "Anyone can use: randomly picks `quantity` unique people from a list or `all` (deduplicated, no extra odds).",
     },
 }
 
@@ -268,6 +277,35 @@ async def list_name_autocomplete(
     return [app_commands.Choice(name=n[:100], value=n[:100]) for n in names[:25]]
 
 
+async def list_pick_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    q = normalize_list_key(current)
+    choices: list[app_commands.Choice[str]] = []
+    if not q or q in "all":
+        choices.append(app_commands.Choice(name="all (unique across all lists)", value="all"))
+    rest = await list_name_autocomplete(interaction, current)
+    for c in rest:
+        if len(choices) >= 25:
+            break
+        choices.append(c)
+    return choices[:25]
+
+
+async def help_command_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    can_view_all = await has_modify_role(interaction.user, interaction.guild)
+    allowed = (
+        list(TEMPLATE_HELP_INFO.keys())
+        if can_view_all
+        else [k for k in PUBLIC_HELP_COMMANDS if k in TEMPLATE_HELP_INFO]
+    )
+    q = current.strip().lower().lstrip("!/")
+    matches = [k for k in allowed if not q or q in k]
+    return [app_commands.Choice(name=k, value=k) for k in matches[:25]]
+
+
 class RemovePlayersSelect(discord.ui.Select):
     def __init__(self, doc_id, list_label: str, options: list[discord.SelectOption]):
         self.doc_id = doc_id
@@ -357,8 +395,27 @@ def build_feedback_template(
     return "\n\n".join(blocks), unresolved
 
 
-def count_people(raw_text: str) -> int:
-    return sum(1 for line in raw_text.splitlines() if line.strip())
+def count_people_mode(raw_text: str, mode: str = "all") -> tuple[int, str]:
+    normalized_mode = (
+        "no_extras"
+        if mode.strip().lower() in ("no_extras", "no extras", "unique", "dedup")
+        else "all"
+    )
+    mentions = re.findall(r"<@!?(\d{15,22})>", raw_text)
+
+    if mentions:
+        if normalized_mode == "all":
+            return len(mentions), "all"
+        return len(set(mentions)), "no_extras"
+
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if normalized_mode == "all":
+        return len(lines), "all"
+
+    seen: set[str] = set()
+    for line in lines:
+        seen.add(re.sub(r"\s+", " ", line.lower()))
+    return len(seen), "no_extras"
 
 
 def render_text_image(text: str, font_path: str) -> BytesIO:
@@ -388,6 +445,64 @@ def render_text_image(text: str, font_path: str) -> BytesIO:
     img.save(buf, format="PNG")
     buf.seek(0)
     return buf
+
+
+async def _convert_font_payload(style: str, text: str):
+    key = style.strip().lower()
+    ttf_path = TTF_FONTS.get(key)
+    if ttf_path and os.path.exists(ttf_path):
+        return ("image", render_text_image(text, ttf_path))
+    table = UNICODE_FONTS.get(key)
+    if table:
+        return ("text", text.translate(table))
+    if "comic" in key:
+        return ("text", text.translate(UNICODE_FONTS["comic"]))
+    return (None, None)
+
+
+def _format_help_lines(
+    user: discord.abc.User,
+    guild: Optional[discord.Guild],
+    command_name: Optional[str] = None,
+) -> tuple[bool, list[str], Optional[str]]:
+    import asyncio as _asyncio
+
+    return True, [], None
+
+
+async def build_help_response(
+    user: discord.abc.User,
+    guild: Optional[discord.Guild],
+    command_name: Optional[str] = None,
+) -> tuple[Optional[str], list[str]]:
+    can_view_all = await has_modify_role(user, guild)
+    allowed_names = (
+        list(TEMPLATE_HELP_INFO.keys())
+        if can_view_all
+        else [k for k in PUBLIC_HELP_COMMANDS if k in TEMPLATE_HELP_INFO]
+    )
+
+    if command_name:
+        key = command_name.lower().lstrip("!/")
+        info = TEMPLATE_HELP_INFO.get(key)
+        if not info or key not in allowed_names:
+            available = ", ".join(
+                f"{'/' if k.startswith('list') or k in ('pa', 'font', 'ft', 'helptemplate') else '!'}{k}"
+                for k in allowed_names
+            )
+            return (
+                f"Unknown or unavailable command `{command_name}`. Available: {available}.",
+                [],
+            )
+        prefix = "/" if key.startswith("list") or key in ("pa", "font", "ft", "helptemplate") else "!"
+        return (f"**{prefix}{key}**\nUsage: {info['usage']}\n{info['desc']}", [])
+
+    lines: list[str] = []
+    for name in allowed_names:
+        info = TEMPLATE_HELP_INFO[name]
+        prefix = "/" if name.startswith("list") or name in ("pa", "font", "ft", "helptemplate") else "!"
+        lines.append(f"**{prefix}{name}** — {info['usage']}\n{info['desc']}")
+    return (None, lines)
 
 
 @bot.event
@@ -761,8 +876,176 @@ async def list_show(
     await send_followup_lines(interaction, lines, ping=should_ping)
 
 
+@bot.tree.command(name="listpick", description="Pick a random quantity of unique people from a list or all")
+@app_commands.describe(
+    list_name="Choose a list or 'all'",
+    quantity="How many people to pick",
+)
+@app_commands.autocomplete(list_name=list_pick_autocomplete)
+async def list_pick(
+    interaction: discord.Interaction,
+    list_name: str,
+    quantity: app_commands.Range[int, 1, 100],
+):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    await interaction.response.defer()
+
+    if normalize_list_key(list_name) == "all":
+        docs = [doc async for doc in lists_col.find({})]
+        pool: list[int] = []
+        seen: set[int] = set()
+        for doc in docs:
+            for uid in doc.get("players", []):
+                uid_int = int(uid)
+                if uid_int not in seen:
+                    seen.add(uid_int)
+                    pool.append(uid_int)
+        source_label = "all lists (deduplicated)"
+    else:
+        doc = await find_list_doc(list_name)
+        if not doc:
+            await interaction.followup.send(
+                f"List **{normalize_list_name(list_name)}** not found."
+            )
+            return
+        pool = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
+        source_label = display_list_name(doc)
+
+    if not pool:
+        await interaction.followup.send(f"No players in **{source_label}**.")
+        return
+
+    pick_count = min(int(quantity), len(pool))
+    picked = random.sample(pool, k=pick_count)
+    usernames = await resolve_usernames_bulk(picked)
+
+    header = f"Picked **{pick_count}** from **{source_label}**"
+    if int(quantity) > len(pool):
+        header += f" (capped at pool size {len(pool)})"
+    header += ":"
+
+    lines = [header] + [f"{i + 1}. <@{uid}> @{usernames.get(uid, uid)}" for i, uid in enumerate(picked)]
+    await send_followup_lines(interaction, lines, ping=True)
+
+
+@bot.tree.command(name="pa", description="Count pings or people in pasted text")
+@app_commands.describe(
+    mode="all counts every ping/entry; no_extras ignores duplicate pings",
+    text="Paste message text or pings to count",
+)
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="all", value="all"),
+        app_commands.Choice(name="no_extras", value="no_extras"),
+    ]
+)
+async def slash_pa(
+    interaction: discord.Interaction,
+    mode: app_commands.Choice[str],
+    text: str,
+):
+    total, used_mode = count_people_mode(text, mode.value)
+    label = "person" if total == 1 else "people"
+    mode_label = "all" if used_mode == "all" else "don't count extras"
+    await interaction.response.send_message(
+        f"{total} {label} ({mode_label}).", ephemeral=True
+    )
+
+
+@bot.tree.command(name="font", description="Convert text into a styled font or PNG")
+@app_commands.describe(
+    style="Font style (bold, italic, script, mono, wide, comic)",
+    text="Text to convert",
+)
+@app_commands.choices(
+    style=[
+        app_commands.Choice(name="bold", value="bold"),
+        app_commands.Choice(name="italic", value="italic"),
+        app_commands.Choice(name="bolditalic", value="bolditalic"),
+        app_commands.Choice(name="script", value="script"),
+        app_commands.Choice(name="mono", value="mono"),
+        app_commands.Choice(name="wide", value="wide"),
+        app_commands.Choice(name="comic", value="comic"),
+    ]
+)
+async def slash_font(interaction: discord.Interaction, style: str, text: str):
+    kind, payload = await _convert_font_payload(style, text.strip())
+    if kind == "image":
+        await interaction.response.send_message(file=discord.File(payload, filename="font.png"))
+        return
+    if kind == "text":
+        await interaction.response.send_message(
+            payload, allowed_mentions=discord.AllowedMentions.none()
+        )
+        return
+    available = ", ".join(sorted(UNICODE_FONTS.keys()))
+    await interaction.response.send_message(
+        f"Unknown font `{style}`. Try: {available}.", ephemeral=True
+    )
+
+
+@bot.tree.command(name="ft", description="Build a feedback template from pasted @username or <@ID> lines")
+@app_commands.describe(text="Lines starting with @username or <@ID>")
+async def slash_ft(interaction: discord.Interaction, text: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to format feedback.", ephemeral=True
+        )
+        return
+
+    template, unresolved = build_feedback_template(text, bot.guilds)
+    if not template:
+        await interaction.response.send_message(
+            "No lines starting with `@` or `<@ID>` were found.", ephemeral=True
+        )
+        return
+
+    msg = f"```\n{template}\n```"
+    if unresolved:
+        msg += f"\nNot found as IDs (won't auto-ping): {', '.join(unresolved)}"
+    await interaction.response.send_message(msg, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="helptemplate", description="Show available commands (User App friendly)")
+@app_commands.describe(command_name="Optional specific command to inspect")
+@app_commands.autocomplete(command_name=help_command_autocomplete)
+async def slash_help_template(
+    interaction: discord.Interaction, command_name: Optional[str] = None
+):
+    single, lines = await build_help_response(interaction.user, interaction.guild, command_name)
+    if single is not None:
+        await interaction.response.send_message(single, ephemeral=True)
+        return
+
+    output = "\n\n".join(lines)
+    if len(output) <= 1900:
+        await interaction.response.send_message(output, ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    chunk = ""
+    for block in lines:
+        candidate = f"{chunk}\n\n{block}".strip()
+        if len(candidate) > 1900:
+            await interaction.followup.send(chunk, ephemeral=True)
+            chunk = block
+        else:
+            chunk = candidate
+    if chunk:
+        await interaction.followup.send(chunk, ephemeral=True)
+
+
 @bot.command(name="ft")
 async def feedback_template(ctx: commands.Context):
+    if not await has_modify_role(ctx.author, ctx.guild):
+        await ctx.reply(
+            "You don't have the required role to use `!ft`.", delete_after=8
+        )
+        return
+
     if not ctx.message.reference:
         await ctx.reply(
             "Reply to a message with `@username` on each line using `!ft`.",
@@ -786,20 +1069,24 @@ async def feedback_template(ctx: commands.Context):
 
 
 @bot.command(name="pa")
-async def people_amount(ctx: commands.Context):
+async def people_amount(ctx: commands.Context, mode: str = "all"):
     if not ctx.message.reference:
-        await ctx.reply("Reply to a list message with `!pa`.", delete_after=8)
+        await ctx.reply(
+            "Reply to a list message with `!pa` (`!pa all` or `!pa no_extras`).",
+            delete_after=8,
+        )
         return
 
     replied_msg = await ctx.channel.fetch_message(ctx.message.reference.message_id)
-    total = count_people(replied_msg.content)
+    total, used_mode = count_people_mode(replied_msg.content, mode)
 
     if total == 0:
         await ctx.reply("No people found in that message.", delete_after=8)
         return
 
     label = "person" if total == 1 else "people"
-    await ctx.reply(f"{total} {label} in that list.")
+    mode_label = "all" if used_mode == "all" else "don't count extras"
+    await ctx.reply(f"{total} {label} in that list ({mode_label}).")
 
 
 @bot.command(name="font")
@@ -817,21 +1104,12 @@ async def change_font(ctx: commands.Context, *, style: str):
         await ctx.reply("That message has no text to convert.", delete_after=8)
         return
 
-    key = style.strip().lower()
-
-    ttf_path = TTF_FONTS.get(key)
-    if ttf_path and os.path.exists(ttf_path):
-        img_buf = render_text_image(text, ttf_path)
-        await ctx.reply(file=discord.File(img_buf, filename="font.png"))
+    kind, payload = await _convert_font_payload(style, text)
+    if kind == "image":
+        await ctx.reply(file=discord.File(payload, filename="font.png"))
         return
-
-    table = UNICODE_FONTS.get(key)
-    if table:
-        await ctx.reply(text.translate(table))
-        return
-
-    if "comic" in key:
-        await ctx.reply(text.translate(UNICODE_FONTS["comic"]))
+    if kind == "text":
+        await ctx.reply(payload, allowed_mentions=discord.AllowedMentions.none())
         return
 
     available = ", ".join(sorted(UNICODE_FONTS.keys()))
@@ -843,34 +1121,10 @@ async def change_font(ctx: commands.Context, *, style: str):
 
 @bot.command(name="helptemplate")
 async def help_template(ctx: commands.Context, command_name: str | None = None):
-    can_view_all = await has_modify_role(ctx.author, ctx.guild)
-    allowed_names = (
-        list(TEMPLATE_HELP_INFO.keys())
-        if can_view_all
-        else [k for k in PUBLIC_HELP_COMMANDS if k in TEMPLATE_HELP_INFO]
-    )
-
-    if command_name:
-        key = command_name.lower().lstrip("!/")
-        info = TEMPLATE_HELP_INFO.get(key)
-        if not info or key not in allowed_names:
-            available = ", ".join(
-                f"{'/' if k.startswith('list') else '!'}{k}" for k in allowed_names
-            )
-            await ctx.reply(
-                f"Unknown or unavailable command `{command_name}`. Available: {available}.",
-                delete_after=8,
-            )
-            return
-        prefix = "/" if key.startswith("list") else "!"
-        await ctx.reply(f"**{prefix}{key}**\nUsage: {info['usage']}\n{info['desc']}")
+    single, lines = await build_help_response(ctx.author, ctx.guild, command_name)
+    if single is not None:
+        await ctx.reply(single, delete_after=8 if single.startswith("Unknown") else None)
         return
-
-    lines = []
-    for name in allowed_names:
-        info = TEMPLATE_HELP_INFO[name]
-        prefix = "/" if name.startswith("list") else "!"
-        lines.append(f"**{prefix}{name}** — {info['usage']}\n{info['desc']}")
 
     output = "\n\n".join(lines)
     if len(output) <= 1900:
@@ -910,6 +1164,28 @@ async def format_context_menu(
     if unresolved:
         msg += f"\nNot found as IDs (won't auto-ping): {', '.join(unresolved)}"
     await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.tree.context_menu(name="PA - All")
+async def pa_all_context_menu(
+    interaction: discord.Interaction, message: discord.Message
+):
+    total, _ = count_people_mode(message.content, "all")
+    label = "person" if total == 1 else "people"
+    await interaction.response.send_message(
+        f"{total} {label} (all).", ephemeral=True
+    )
+
+
+@bot.tree.context_menu(name="PA - No Extras")
+async def pa_no_extras_context_menu(
+    interaction: discord.Interaction, message: discord.Message
+):
+    total, _ = count_people_mode(message.content, "no_extras")
+    label = "person" if total == 1 else "people"
+    await interaction.response.send_message(
+        f"{total} {label} (don't count extras).", ephemeral=True
+    )
 
 
 async def start_health_server():
