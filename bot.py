@@ -42,6 +42,7 @@ PUBLIC_HELP_COMMANDS = (
     "listall",
     "list",
     "listpick",
+    "listsummary",
     "invitesummary",
     "invitesum",
     "invitetotal",
@@ -100,6 +101,10 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "usage": "Reply -> `!ft` or `/ft <text>` (or Apps -> Format Feedback)",
         "desc": f"Turns `@username` or `<@ID>` lines into a copyable feedback template. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
+    "listft": {
+        "usage": "`/listft <list_name>`",
+        "desc": f"Builds a copyable feedback template for everyone in that list. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+    },
     "pa": {
         "usage": "Reply -> `!pa [all|no_extras]` or `/pa <mode> <text>` (or Apps menu)",
         "desc": "Counts `@(...)` entries in a message. `all` counts every entry; `no_extras` ignores duplicates.",
@@ -140,13 +145,21 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "usage": "`/listsub <list_name> <player_id>`",
         "desc": f"Subtracts/removes a player by Discord ID. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
+    "listsubeasy": {
+        "usage": "`/listsubeasy <list_name> <person>`",
+        "desc": f"Removes a player from a list by picking them from a dropdown (no ID pasting needed). Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+    },
     "listmode": {
         "usage": "`/listmode <list_name> <normal|invites>`",
         "desc": f"Sets a list's mode to `invites` or `normal`. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "listinv": {
-        "usage": "`/listinv <add|sub|rank> <list_name> <user_id> [quantity] [rank]`",
-        "desc": f"Adds/subtracts invites or sets rank (`Demoted`, `Safe`, `Promoted`) for a user in that list. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "usage": "`/listinv <add|sub|rank> <list_name> <user_id> [quantity] [rank] [details]`",
+        "desc": f"Adds/subtracts invites, sets rank (`Demoted`, `Safe`, `Promoted`), and optionally saves weekly `details` notes. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+    },
+    "listsummary": {
+        "usage": "`/listsummary <list_name>`",
+        "desc": "Outputs a copy-pasteable summary grouped by rank: `(user) [X Invites] [Rank] - YM` with optional details.",
     },
     "invitesummary": {
         "usage": "`/invitesummary <list_name>`",
@@ -166,7 +179,7 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     },
     "invitecheck": {
         "usage": "`/invitecheck <list_name> [user_id]`",
-        "desc": "Checks a user's un-reset invites, rank, and pay in a list.",
+        "desc": "Checks a user's un-reset invites, rank, pay, and details in a list.",
     },
     "listall": {
         "usage": "`/listall <lists|players> [ping]`",
@@ -196,7 +209,7 @@ _UNARY_OPS = {
     ast.USub: operator.neg,
 }
 
-VALID_RANKS = ("Demoted", "Safe", "Promoted")
+VALID_RANKS = ("Promoted", "Safe", "Demoted")
 
 
 def calculate_invite_pay_m(invites: int) -> int:
@@ -218,11 +231,16 @@ def normalize_invite_map(doc: dict) -> dict[str, dict]:
                 rank = entry.get("rank", "Safe")
                 if rank not in VALID_RANKS:
                     rank = "Safe"
-                normalized[str(uid_str)] = {"invites": inv, "rank": rank}
+                details = str(entry.get("details", "")).strip()
+                normalized[str(uid_str)] = {
+                    "invites": inv,
+                    "rank": rank,
+                    "details": details,
+                }
     for uid in doc.get("players", []):
         key = str(int(uid))
         if key not in normalized:
-            normalized[key] = {"invites": 0, "rank": "Safe"}
+            normalized[key] = {"invites": 0, "rank": "Safe", "details": ""}
     return normalized
 
 
@@ -338,6 +356,17 @@ def parse_discord_id(raw: str) -> Optional[int]:
     if match:
         return int(match.group(1))
     return None
+
+
+def _cached_username_sync(user_id: int) -> str:
+    cached = bot.get_user(user_id)
+    if cached:
+        return cached.name
+    for guild in bot.guilds:
+        member = guild.get_member(user_id)
+        if member:
+            return member.name
+    return str(user_id)
 
 
 async def resolve_username(user_id: int) -> str:
@@ -473,6 +502,38 @@ async def list_pick_autocomplete(
             break
         choices.append(c)
     return choices[:25]
+
+
+async def list_member_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    if lists_col is None:
+        return []
+    list_name = getattr(interaction.namespace, "list_name", None)
+    if not list_name:
+        return []
+
+    try:
+        doc = await asyncio.wait_for(
+            find_list_doc(str(list_name), {"players": 1}), timeout=2.0
+        )
+    except Exception:
+        return []
+
+    if not doc:
+        return []
+
+    players = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
+    q = current.strip().lower().lstrip("@")
+    choices: list[app_commands.Choice[str]] = []
+    for uid in players:
+        uname = _cached_username_sync(uid)
+        display = f"@{uname} ({uid})" if uname != str(uid) else str(uid)
+        if not q or q in uname.lower() or q in str(uid):
+            choices.append(app_commands.Choice(name=display[:100], value=str(uid)))
+        if len(choices) >= 25:
+            break
+    return choices
 
 
 async def help_command_autocomplete(
@@ -656,10 +717,13 @@ async def build_help_response(
         "pa",
         "font",
         "ft",
+        "listft",
         "math",
         "helptemplate",
         "listmode",
         "listinv",
+        "listsummary",
+        "listsubeasy",
         "invitesummary",
         "invitereset",
         "invitetotal",
@@ -886,13 +950,17 @@ async def list_mode(
     )
 
 
-@bot.tree.command(name="listinv", description="Add, subtract, or rank a user's invites in a list")
+@bot.tree.command(
+    name="listinv",
+    description="Add, subtract, rank, or add details to a user's invites in a list",
+)
 @app_commands.describe(
     action="add, sub, or rank",
     list_name="Choose a list",
     user_id="User's Discord numeric ID or mention",
     quantity="Invite amount (required for add/sub)",
     rank="Rank (required for rank: Demoted, Safe, Promoted)",
+    details="Optional note (e.g., how well they did this week)",
 )
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 @app_commands.choices(
@@ -914,6 +982,7 @@ async def list_inv(
     user_id: str,
     quantity: Optional[app_commands.Range[int, 1, 100000]] = None,
     rank: Optional[app_commands.Choice[str]] = None,
+    details: Optional[str] = None,
 ):
     if not await has_modify_role(interaction.user, interaction.guild):
         await interaction.response.send_message(
@@ -942,7 +1011,10 @@ async def list_inv(
     label = display_list_name(doc)
     invite_data = normalize_invite_map(doc)
     uid_key = str(uid)
-    entry = invite_data.get(uid_key, {"invites": 0, "rank": "Safe"})
+    entry = invite_data.get(uid_key, {"invites": 0, "rank": "Safe", "details": ""})
+
+    if details is not None:
+        entry["details"] = details.strip()
 
     if action.value in ("add", "sub"):
         if quantity is None:
@@ -998,9 +1070,130 @@ async def list_inv(
             f"(**{entry['invites']}** invites)."
         )
 
+    if details is not None and details.strip():
+        msg += f"\nDetails saved: `{details.strip()}`"
+
     await interaction.response.send_message(
         msg, allowed_mentions=discord.AllowedMentions.none()
     )
+
+
+@bot.tree.command(
+    name="listsummary",
+    description="Copy-pasteable summary grouped by rank with invites, pay, and details",
+)
+@app_commands.describe(list_name="Choose a list")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def list_summary(interaction: discord.Interaction, list_name: str):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    invite_data = normalize_invite_map(doc)
+    if not invite_data:
+        await interaction.response.send_message(
+            f"No entries found in **{label}**."
+        )
+        return
+
+    await interaction.response.defer()
+    lines: list[str] = []
+    for rank_name in VALID_RANKS:
+        rank_keys = [
+            uid_key
+            for uid_key, entry in invite_data.items()
+            if entry.get("rank", "Safe") == rank_name
+        ]
+        if not rank_keys:
+            continue
+        rank_keys.sort(key=lambda s: int(s))
+        for uid_key in rank_keys:
+            entry = invite_data[uid_key]
+            invites = int(entry.get("invites", 0))
+            pay_m = calculate_invite_pay_m(invites)
+            inv_label = "Invite" if invites == 1 else "Invites"
+            line = f"<@{uid_key}> [{invites} {inv_label}] [{rank_name}] - {pay_m}M"
+            note = str(entry.get("details", "")).strip()
+            if note:
+                line += f" | {note}"
+            lines.append(line)
+
+    if not lines:
+        await interaction.followup.send(f"No entries found in **{label}**.")
+        return
+
+    chunk = ""
+    for line in lines:
+        candidate = f"{chunk}\n{line}".strip() if chunk else line
+        if len(candidate) > 1900:
+            await interaction.followup.send(
+                f"```\n{chunk}\n```", allowed_mentions=discord.AllowedMentions.none()
+            )
+            chunk = line
+        else:
+            chunk = candidate
+    if chunk:
+        await interaction.followup.send(
+            f"```\n{chunk}\n```", allowed_mentions=discord.AllowedMentions.none()
+        )
+
+
+@bot.tree.command(
+    name="listft",
+    description="Generate a copyable feedback template for everyone on a list",
+)
+@app_commands.describe(list_name="Choose a list")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def list_ft(interaction: discord.Interaction, list_name: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to format feedback.", ephemeral=True
+        )
+        return
+
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    players = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
+    if not players:
+        await interaction.response.send_message(
+            f"List **{label}** is empty.", ephemeral=True
+        )
+        return
+
+    blocks = [f"<@{uid}>\n- " for uid in players]
+    await interaction.response.defer()
+    chunk = ""
+    for block in blocks:
+        candidate = f"{chunk}\n\n{block}".strip() if chunk else block
+        if len(candidate) > 1900:
+            await interaction.followup.send(
+                f"```\n{chunk}\n```", allowed_mentions=discord.AllowedMentions.none()
+            )
+            chunk = block
+        else:
+            chunk = candidate
+    if chunk:
+        await interaction.followup.send(
+            f"```\n{chunk}\n```", allowed_mentions=discord.AllowedMentions.none()
+        )
 
 
 @bot.tree.command(
@@ -1109,7 +1302,12 @@ async def invite_reset(
             entry = invite_data[uid_key]
             invites = int(entry.get("invites", 0))
             rank = entry.get("rank", "Safe")
-            updated_invite_data[uid_key] = {"invites": 0, "rank": rank}
+            details = str(entry.get("details", ""))
+            updated_invite_data[uid_key] = {
+                "invites": 0,
+                "rank": rank,
+                "details": details,
+            }
             if invites > 0:
                 archived_entries += 1
                 archive_doc = await invite_archive_col.find_one({"_id": uid_key})
@@ -1227,7 +1425,7 @@ async def invite_sum(
 
 @bot.tree.command(
     name="invitecheck",
-    description="Check a user's un-reset invites, rank, and pay in a list",
+    description="Check a user's un-reset invites, rank, pay, and details in a list",
 )
 @app_commands.describe(
     list_name="Choose a list",
@@ -1262,13 +1460,20 @@ async def invite_check(
 
     label = display_list_name(doc)
     invite_data = normalize_invite_map(doc)
-    entry = invite_data.get(str(target_id), {"invites": 0, "rank": "Safe"})
+    entry = invite_data.get(
+        str(target_id), {"invites": 0, "rank": "Safe", "details": ""}
+    )
     invites = int(entry.get("invites", 0))
     rank = entry.get("rank", "Safe")
     pay_m = calculate_invite_pay_m(invites)
+    note = str(entry.get("details", "")).strip()
+
+    msg = f"<@{target_id}> in **{label}**: **{invites}** invites | Rank: **{rank}** | Pay: **{pay_m}M**"
+    if note:
+        msg += f"\nDetails: {note}"
 
     await interaction.response.send_message(
-        f"<@{target_id}> in **{label}**: **{invites}** invites | Rank: **{rank}** | Pay: **{pay_m}M**",
+        msg,
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
@@ -1318,7 +1523,7 @@ async def list_add(interaction: discord.Interaction, player_id: str, list_name: 
             "$addToSet": {"players": uid},
             "$set": {
                 f"invite_data.{uid}": doc.get("invite_data", {}).get(
-                    str(uid), {"invites": 0, "rank": "Safe"}
+                    str(uid), {"invites": 0, "rank": "Safe", "details": ""}
                 )
             },
         },
@@ -1397,6 +1602,67 @@ async def list_sub(interaction: discord.Interaction, list_name: str, player_id: 
     if uid is None:
         await interaction.response.send_message(
             "Enter a valid numeric Discord user ID.", ephemeral=True
+        )
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    players = [int(x) for x in doc.get("players", [])]
+    if uid not in players:
+        await interaction.response.send_message(
+            f"<@{uid}> is not in **{label}**.",
+            allowed_mentions=discord.AllowedMentions.none(),
+            ephemeral=True,
+        )
+        return
+
+    await lists_col.update_one(
+        {"_id": doc["_id"]},
+        {
+            "$pull": {"players": uid},
+            "$unset": {f"invite_data.{uid}": ""},
+        },
+    )
+    uname = await resolve_username(uid)
+    await interaction.response.send_message(
+        f"Removed <@{uid}> (@{uname}) from **{label}**.",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@bot.tree.command(
+    name="listsubeasy",
+    description="Remove a person from a list by picking them from options (no ID needed)",
+)
+@app_commands.describe(
+    list_name="Choose a list",
+    person="Pick the person to remove",
+)
+@app_commands.autocomplete(
+    list_name=list_name_autocomplete,
+    person=list_member_autocomplete,
+)
+async def list_sub_easy(interaction: discord.Interaction, list_name: str, person: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to remove players from lists.", ephemeral=True
+        )
+        return
+
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    uid = parse_discord_id(person)
+    if uid is None:
+        await interaction.response.send_message(
+            "Pick a valid person from the dropdown list.", ephemeral=True
         )
         return
 
