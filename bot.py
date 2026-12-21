@@ -19,6 +19,12 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 # Optional fallback mappings if someone isn't in any shared server:
 MANUAL_IDS: dict[str, int] = {}
 
+# Only members with this role ID in a guild shared with the bot can modify lists/format feedback:
+ALLOWED_MODIFY_ROLE_ID = 1584370629547917403
+
+# Commands shown to users without ALLOWED_MODIFY_ROLE_ID in !helptemplate:
+PUBLIC_HELP_COMMANDS = ("ft", "pa", "font", "listall", "list")
+
 mongo_client: Optional[AsyncIOMotorClient] = None
 lists_col = None
 
@@ -59,7 +65,7 @@ TTF_FONTS: dict[str, str] = {
 TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     "ft": {
         "usage": "Reply to a message -> `!ft`",
-        "desc": "Turns `@username` or `<@ID>` lines into a copyable feedback template with `- ` bullet lines, swapping in `<@ID>` pings when matched from shared servers or `MANUAL_IDS`.",
+        "desc": "Turns `@username` or `<@ID>` lines into a copyable feedback template with `- ` bullet lines.",
     },
     "pa": {
         "usage": "Reply to a message -> `!pa`",
@@ -67,41 +73,62 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     },
     "font": {
         "usage": "Reply to a message -> `!font <style>`",
-        "desc": "Converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or renders a PNG image if a matching `.ttf` file is in `fonts/` (`comic sans ms`, `comic sans`, `comic`).",
+        "desc": "Converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or PNG image.",
     },
     "listcreate": {
         "usage": "`/listcreate <name>`",
-        "desc": "Creates a new persistent list in MongoDB with capitals preserved, without modifying existing lists.",
+        "desc": f"Creates a new persistent list in MongoDB with capitals preserved. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "listrename": {
         "usage": "`/listrename <list_name> <new_name>`",
-        "desc": "Renames an existing list while keeping all its players and MongoDB data.",
+        "desc": f"Renames an existing list while keeping its players. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "listdelete": {
         "usage": "`/listdelete <list_name>`",
-        "desc": "Deletes an existing list from MongoDB.",
+        "desc": f"Deletes an existing list from MongoDB. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "listadd": {
         "usage": "`/listadd <player_id> <list_name>`",
-        "desc": "Adds a Discord user ID (or mention) to a list, skipping duplicates.",
+        "desc": f"Adds a Discord user ID (or mention) to a list. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "listremove": {
         "usage": "`/listremove <list_name>`",
-        "desc": "Opens a pop-up dropdown menu so you can pick one or more players to remove from that list.",
+        "desc": f"Opens a pop-up dropdown menu to remove players. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "listsub": {
         "usage": "`/listsub <list_name> <player_id>`",
-        "desc": "Subtracts/removes a player from the chosen list by pasting their Discord numeric ID (or mention).",
+        "desc": f"Subtracts/removes a player by Discord ID. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "listall": {
         "usage": "`/listall <lists|players> [ping]`",
-        "desc": "Shows all lists or every unique player across all lists combined (duplicates removed), with optional ping toggle.",
+        "desc": "Anyone can use: shows all lists or unique players across all lists.",
     },
     "list": {
         "usage": "`/list <list_name> <people> [ping]`",
-        "desc": "Lists everyone in the chosen list, one per line as `<@id> @username`, with optional ping toggle.",
+        "desc": "Anyone can use: lists everyone in the chosen list as `<@id> @username`.",
     },
 }
+
+
+async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild] = None) -> bool:
+    guilds_to_check: list[discord.Guild] = []
+    if guild is not None:
+        guilds_to_check.append(guild)
+    for g in bot.guilds:
+        if g not in guilds_to_check:
+            guilds_to_check.append(g)
+
+    for g in guilds_to_check:
+        member = g.get_member(user.id)
+        if member is None:
+            try:
+                member = await asyncio.wait_for(g.fetch_member(user.id), timeout=2.0)
+            except Exception:
+                member = None
+        if member and any(role.id == ALLOWED_MODIFY_ROLE_ID for role in member.roles):
+            return True
+
+    return False
 
 
 def normalize_list_name(name: str) -> str:
@@ -253,6 +280,12 @@ class RemovePlayersSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
+        if not await has_modify_role(interaction.user, interaction.guild):
+            await interaction.response.send_message(
+                "You don't have the required role to modify lists.", ephemeral=True
+            )
+            return
+
         if lists_col is None:
             await interaction.response.send_message(
                 "MongoDB is not connected.", ephemeral=True
@@ -383,6 +416,12 @@ async def on_ready():
 @bot.tree.command(name="listcreate", description="Create a new player list")
 @app_commands.describe(name="Name of the list (capitals allowed)")
 async def list_create(interaction: discord.Interaction, name: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to create lists.", ephemeral=True
+        )
+        return
+
     if lists_col is None:
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
@@ -408,6 +447,12 @@ async def list_create(interaction: discord.Interaction, name: str):
 @app_commands.describe(list_name="Current list", new_name="New name (capitals allowed)")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_rename(interaction: discord.Interaction, list_name: str, new_name: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to rename lists.", ephemeral=True
+        )
+        return
+
     if lists_col is None:
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
@@ -447,6 +492,12 @@ async def list_rename(interaction: discord.Interaction, list_name: str, new_name
 @app_commands.describe(list_name="Choose a list to delete")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_delete(interaction: discord.Interaction, list_name: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to delete lists.", ephemeral=True
+        )
+        return
+
     if lists_col is None:
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
@@ -467,6 +518,12 @@ async def list_delete(interaction: discord.Interaction, list_name: str):
 @app_commands.describe(player_id="Player's Discord numeric ID", list_name="Target list")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_add(interaction: discord.Interaction, player_id: str, list_name: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to add players to lists.", ephemeral=True
+        )
+        return
+
     if lists_col is None:
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
@@ -508,6 +565,12 @@ async def list_add(interaction: discord.Interaction, player_id: str, list_name: 
 @app_commands.describe(list_name="Choose a list")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_remove(interaction: discord.Interaction, list_name: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to remove players from lists.", ephemeral=True
+        )
+        return
+
     if lists_col is None:
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
@@ -551,6 +614,12 @@ async def list_remove(interaction: discord.Interaction, list_name: str):
 )
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_sub(interaction: discord.Interaction, list_name: str, player_id: str):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to remove players from lists.", ephemeral=True
+        )
+        return
+
     if lists_col is None:
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
@@ -774,13 +843,22 @@ async def change_font(ctx: commands.Context, *, style: str):
 
 @bot.command(name="helptemplate")
 async def help_template(ctx: commands.Context, command_name: str | None = None):
+    can_view_all = await has_modify_role(ctx.author, ctx.guild)
+    allowed_names = (
+        list(TEMPLATE_HELP_INFO.keys())
+        if can_view_all
+        else [k for k in PUBLIC_HELP_COMMANDS if k in TEMPLATE_HELP_INFO]
+    )
+
     if command_name:
         key = command_name.lower().lstrip("!/")
         info = TEMPLATE_HELP_INFO.get(key)
-        if not info:
-            available = ", ".join(f"!{k}" for k in TEMPLATE_HELP_INFO)
+        if not info or key not in allowed_names:
+            available = ", ".join(
+                f"{'/' if k.startswith('list') else '!'}{k}" for k in allowed_names
+            )
             await ctx.reply(
-                f"Unknown command `{command_name}`. Available: {available}.",
+                f"Unknown or unavailable command `{command_name}`. Available: {available}.",
                 delete_after=8,
             )
             return
@@ -789,7 +867,8 @@ async def help_template(ctx: commands.Context, command_name: str | None = None):
         return
 
     lines = []
-    for name, info in TEMPLATE_HELP_INFO.items():
+    for name in allowed_names:
+        info = TEMPLATE_HELP_INFO[name]
         prefix = "/" if name.startswith("list") else "!"
         lines.append(f"**{prefix}{name}** — {info['usage']}\n{info['desc']}")
 
@@ -814,6 +893,12 @@ async def help_template(ctx: commands.Context, command_name: str | None = None):
 async def format_context_menu(
     interaction: discord.Interaction, message: discord.Message
 ):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to format feedback.", ephemeral=True
+        )
+        return
+
     template, unresolved = build_feedback_template(message.content, bot.guilds)
     if not template:
         await interaction.response.send_message(
