@@ -53,6 +53,14 @@ mongo_client: Optional[AsyncIOMotorClient] = None
 lists_col = None
 invite_archive_col = None
 
+_LIST_CACHE_NAMES: list[str] = []
+_LIST_CACHE_TS: float = 0.0
+
+
+def invalidate_list_cache():
+    global _LIST_CACHE_TS
+    _LIST_CACHE_TS = 0.0
+
 
 def _make_unicode_map(
     upper_start: int, lower_start: int, digit_start: int | None = None
@@ -304,7 +312,7 @@ def display_list_name(doc: dict) -> str:
     name = doc.get("name")
     if isinstance(name, str) and name.strip():
         return normalize_list_name(name)
-    return str(doc["_id"])
+    return str(doc.get("_id", ""))
 
 
 async def find_list_doc(name: str, projection: Optional[dict] = None) -> Optional[dict]:
@@ -414,21 +422,42 @@ async def send_followup_lines(
         )
 
 
+async def _get_cached_list_names() -> list[str]:
+    global _LIST_CACHE_NAMES, _LIST_CACHE_TS
+    if lists_col is None:
+        return _LIST_CACHE_NAMES
+
+    now = asyncio.get_running_loop().time()
+    if _LIST_CACHE_NAMES and (now - _LIST_CACHE_TS) < 15.0:
+        return _LIST_CACHE_NAMES
+
+    try:
+        cursor = lists_col.find({}, {"_id": 1, "name": 1, "key": 1}).limit(100)
+        names: list[str] = []
+        async for doc in cursor:
+            label = display_list_name(doc).strip()
+            if label:
+                names.append(label)
+        names = sorted(set(names), key=lambda s: s.lower())
+        _LIST_CACHE_NAMES = names
+        _LIST_CACHE_TS = now
+    except Exception as exc:
+        print(f"Autocomplete Mongo error: {exc}", flush=True)
+
+    return _LIST_CACHE_NAMES
+
+
 async def list_name_autocomplete(
     _interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
-    if lists_col is None:
-        return []
     q = normalize_list_key(current)
-    cursor = lists_col.find({}, {"_id": 1, "name": 1, "key": 1}).limit(100)
-    names: list[str] = []
-    async for doc in cursor:
-        label = display_list_name(doc)
-        key = str(doc.get("key") or normalize_list_key(label))
-        if not q or q in key:
-            names.append(label)
-    names.sort(key=lambda s: s.lower())
-    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in names[:25]]
+    try:
+        names = await asyncio.wait_for(_get_cached_list_names(), timeout=2.2)
+    except Exception:
+        names = _LIST_CACHE_NAMES
+
+    matches = [n for n in names if not q or q in n.lower()]
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in matches[:25]]
 
 
 async def list_pick_autocomplete(
@@ -436,7 +465,7 @@ async def list_pick_autocomplete(
 ) -> list[app_commands.Choice[str]]:
     q = normalize_list_key(current)
     choices: list[app_commands.Choice[str]] = []
-    if not q or q in "all":
+    if not q or "all" in q:
         choices.append(app_commands.Choice(name="all (unique across all lists)", value="all"))
     rest = await list_name_autocomplete(interaction, current)
     for c in rest:
@@ -675,6 +704,7 @@ async def setup_hook():
         await lists_col.create_index("key")
         await invite_archive_col.create_index("_id")
         print(f"Connected to MongoDB (db={db_name}, collections=lists,invite_archive).", flush=True)
+        await _get_cached_list_names()
     else:
         print("WARNING: MONGODB_URI is not set; /list* commands will fail.", flush=True)
 
@@ -728,6 +758,7 @@ async def list_create(interaction: discord.Interaction, name: str):
             "invite_data": {},
         }
     )
+    invalidate_list_cache()
     await interaction.response.send_message(f"Created list **{clean}**.")
 
 
@@ -780,6 +811,7 @@ async def list_rename(interaction: discord.Interaction, list_name: str, new_name
         }
     )
     await lists_col.delete_one({"_id": doc["_id"]})
+    invalidate_list_cache()
     await interaction.response.send_message(
         f"Renamed list **{old_label}** to **{clean_new}**."
     )
@@ -808,6 +840,7 @@ async def list_delete(interaction: discord.Interaction, list_name: str):
 
     label = display_list_name(doc)
     await lists_col.delete_one({"_id": doc["_id"]})
+    invalidate_list_cache()
     await interaction.response.send_message(f"Deleted list **{label}**.")
 
 
