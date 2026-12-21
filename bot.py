@@ -1,5 +1,7 @@
+import ast
 import asyncio
 from io import BytesIO
+import operator
 import os
 import random
 import re
@@ -24,7 +26,16 @@ MANUAL_IDS: dict[str, int] = {}
 ALLOWED_MODIFY_ROLE_ID = 1584370629547917403
 
 # Commands shown to users without ALLOWED_MODIFY_ROLE_ID in !helptemplate / /helptemplate:
-PUBLIC_HELP_COMMANDS = ("ft", "pa", "font", "listall", "list", "listpick", "helptemplate")
+PUBLIC_HELP_COMMANDS = (
+    "ft",
+    "pa",
+    "font",
+    "math",
+    "listall",
+    "list",
+    "listpick",
+    "helptemplate",
+)
 
 mongo_client: Optional[AsyncIOMotorClient] = None
 lists_col = None
@@ -76,6 +87,10 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "usage": "Reply -> `!font <style>` or `/font <style> <text>`",
         "desc": "Converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or PNG image.",
     },
+    "math": {
+        "usage": "`/math <expression>` or `!math <expression>`",
+        "desc": "Anyone can use: evaluates math with PEMDAS (supports `x`, `*`, `/`, `^`, and parentheses).",
+    },
     "helptemplate": {
         "usage": "`!helptemplate [command]` or `/helptemplate [command]`",
         "desc": "Shows available commands (filtered by role unless you have the modify role).",
@@ -113,10 +128,77 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "desc": "Anyone can use: lists everyone in the chosen list as `<@id> @username`.",
     },
     "listpick": {
-        "usage": "`/listpick <list_name|all> <quantity>`",
-        "desc": "Anyone can use: randomly picks `quantity` unique people from a list or `all` (deduplicated, no extra odds).",
+        "usage": "`/listpick <list_name|all> <quantity> [ping]`",
+        "desc": "Anyone can use: randomly picks `quantity` unique people from a list or `all` (deduplicated, no extra odds), with optional ping toggle.",
     },
 }
+
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def normalize_math_expr(expr: str) -> str:
+    cleaned = expr.strip()
+    cleaned = cleaned.replace("×", "*").replace("÷", "/")
+    # Convert standalone x/X between numbers/parens into multiplication: 183x92 -> 183*92
+    cleaned = re.sub(r"(?<=[0-9\)])\s*[xX]\s*(?=[0-9\(])", "*", cleaned)
+    # Implicit multiplication: 3(1/3) -> 3*(1/3), )( -> )*(
+    cleaned = re.sub(r"(?<=[0-9\)])\s*\(", "*(", cleaned)
+    cleaned = re.sub(r"\)\s*(?=[0-9\(])", ")*", cleaned)
+    cleaned = cleaned.replace("^", "**")
+    return cleaned
+
+
+def _eval_ast_node(node: ast.AST) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body)
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+    ):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+        val = _eval_ast_node(node.operand)
+        return _UNARY_OPS[type(node.op)](val)
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        left = _eval_ast_node(node.left)
+        right = _eval_ast_node(node.right)
+        if isinstance(node.op, ast.Pow) and (abs(left) > 1e6 or abs(right) > 1000):
+            raise ValueError("Exponent is too large.")
+        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0:
+            raise ZeroDivisionError("Cannot divide by zero.")
+        result = _BIN_OPS[type(node.op)](left, right)
+        if isinstance(result, complex) or abs(result) == float("inf"):
+            raise ValueError("Result is out of range.")
+        return float(result)
+    raise ValueError("Unsupported math syntax.")
+
+
+def evaluate_pemdas(expr: str) -> tuple[str, str]:
+    normalized = normalize_math_expr(expr)
+    if not normalized:
+        raise ValueError("Enter a math expression.")
+    if len(normalized) > 200:
+        raise ValueError("Expression is too long.")
+    tree = ast.parse(normalized, mode="eval")
+    value = _eval_ast_node(tree)
+    if value.is_integer() and abs(value) < 1e15:
+        formatted = str(int(value))
+    else:
+        formatted = f"{value:.10g}"
+    return normalized, formatted
 
 
 async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild] = None) -> bool:
@@ -460,16 +542,6 @@ async def _convert_font_payload(style: str, text: str):
     return (None, None)
 
 
-def _format_help_lines(
-    user: discord.abc.User,
-    guild: Optional[discord.Guild],
-    command_name: Optional[str] = None,
-) -> tuple[bool, list[str], Optional[str]]:
-    import asyncio as _asyncio
-
-    return True, [], None
-
-
 async def build_help_response(
     user: discord.abc.User,
     guild: Optional[discord.Guild],
@@ -481,26 +553,27 @@ async def build_help_response(
         if can_view_all
         else [k for k in PUBLIC_HELP_COMMANDS if k in TEMPLATE_HELP_INFO]
     )
+    slash_cmds = {"pa", "font", "ft", "math", "helptemplate"}
 
     if command_name:
         key = command_name.lower().lstrip("!/")
         info = TEMPLATE_HELP_INFO.get(key)
         if not info or key not in allowed_names:
             available = ", ".join(
-                f"{'/' if k.startswith('list') or k in ('pa', 'font', 'ft', 'helptemplate') else '!'}{k}"
+                f"{'/' if k.startswith('list') or k in slash_cmds else '!'}{k}"
                 for k in allowed_names
             )
             return (
                 f"Unknown or unavailable command `{command_name}`. Available: {available}.",
                 [],
             )
-        prefix = "/" if key.startswith("list") or key in ("pa", "font", "ft", "helptemplate") else "!"
+        prefix = "/" if key.startswith("list") or key in slash_cmds else "!"
         return (f"**{prefix}{key}**\nUsage: {info['usage']}\n{info['desc']}", [])
 
     lines: list[str] = []
     for name in allowed_names:
         info = TEMPLATE_HELP_INFO[name]
-        prefix = "/" if name.startswith("list") or name in ("pa", "font", "ft", "helptemplate") else "!"
+        prefix = "/" if name.startswith("list") or name in slash_cmds else "!"
         lines.append(f"**{prefix}{name}** — {info['usage']}\n{info['desc']}")
     return (None, lines)
 
@@ -880,17 +953,26 @@ async def list_show(
 @app_commands.describe(
     list_name="Choose a list or 'all'",
     quantity="How many people to pick",
+    ping="Whether to ping the picked people",
 )
 @app_commands.autocomplete(list_name=list_pick_autocomplete)
+@app_commands.choices(
+    ping=[
+        app_commands.Choice(name="yes", value="yes"),
+        app_commands.Choice(name="no", value="no"),
+    ]
+)
 async def list_pick(
     interaction: discord.Interaction,
     list_name: str,
     quantity: app_commands.Range[int, 1, 100],
+    ping: Optional[app_commands.Choice[str]] = None,
 ):
     if lists_col is None:
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
 
+    should_ping = True if ping is None else (ping.value == "yes")
     await interaction.response.defer()
 
     if normalize_list_key(list_name) == "all":
@@ -927,8 +1009,10 @@ async def list_pick(
         header += f" (capped at pool size {len(pool)})"
     header += ":"
 
-    lines = [header] + [f"{i + 1}. <@{uid}> @{usernames.get(uid, uid)}" for i, uid in enumerate(picked)]
-    await send_followup_lines(interaction, lines, ping=True)
+    lines = [header] + [
+        f"{i + 1}. <@{uid}> @{usernames.get(uid, uid)}" for i, uid in enumerate(picked)
+    ]
+    await send_followup_lines(interaction, lines, ping=should_ping)
 
 
 @bot.tree.command(name="pa", description="Count pings or people in pasted text")
@@ -1007,6 +1091,26 @@ async def slash_ft(interaction: discord.Interaction, text: str):
     if unresolved:
         msg += f"\nNot found as IDs (won't auto-ping): {', '.join(unresolved)}"
     await interaction.response.send_message(msg, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(name="math", description="Evaluate a math expression using PEMDAS")
+@app_commands.describe(expression="Example: 183x92 or 74/12/3x(1/3)")
+async def slash_math(interaction: discord.Interaction, expression: str):
+    try:
+        normalized, result = evaluate_pemdas(expression)
+    except ZeroDivisionError:
+        await interaction.response.send_message("Cannot divide by zero.", ephemeral=True)
+        return
+    except Exception as exc:
+        await interaction.response.send_message(
+            f"Invalid math expression: {exc}", ephemeral=True
+        )
+        return
+
+    await interaction.response.send_message(
+        f"`{expression}` = **{result}**\n-# PEMDAS: `{normalized}`",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 
 @bot.tree.command(name="helptemplate", description="Show available commands (User App friendly)")
@@ -1116,6 +1220,23 @@ async def change_font(ctx: commands.Context, *, style: str):
     await ctx.reply(
         f"Unknown font `{style}`. Try: {available} (or add a `.ttf` file to `fonts/` for real image rendering).",
         delete_after=10,
+    )
+
+
+@bot.command(name="math")
+async def prefix_math(ctx: commands.Context, *, expression: str = ""):
+    try:
+        normalized, result = evaluate_pemdas(expression)
+    except ZeroDivisionError:
+        await ctx.reply("Cannot divide by zero.", delete_after=8)
+        return
+    except Exception as exc:
+        await ctx.reply(f"Invalid math expression: {exc}", delete_after=8)
+        return
+
+    await ctx.reply(
+        f"`{expression}` = **{result}**\n-# PEMDAS: `{normalized}`",
+        allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
