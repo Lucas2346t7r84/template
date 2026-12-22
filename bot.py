@@ -59,6 +59,8 @@ _LIST_CACHE_NAMES: list[str] = []
 _LIST_CACHE_TS: float = 0.0
 _USERNAME_CACHE: dict[int, tuple[str, float]] = {}
 _ROLE_CACHE: dict[int, tuple[bool, float]] = {}
+_WATCHDOG_STARTED = False
+_HEALTH_STARTED = False
 
 
 def invalidate_list_cache():
@@ -320,7 +322,6 @@ async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild]
             _ROLE_CACHE[user.id] = (True, now)
             return True
 
-    # Single bounded REST fallback only if not cached in any guild
     for g in guilds_to_check[:2]:
         try:
             member = await asyncio.wait_for(g.fetch_member(user.id), timeout=1.5)
@@ -792,6 +793,24 @@ async def build_help_response(
     return (None, lines)
 
 
+async def _idle_watchdog():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        await asyncio.sleep(240)
+        latency_ms = round(bot.latency * 1000) if bot.latency == bot.latency else -1
+        db_ok = False
+        if lists_col is not None:
+            try:
+                await asyncio.wait_for(lists_col.estimated_document_count(), timeout=3.0)
+                db_ok = True
+            except Exception as exc:
+                print(f"[Watchdog] Mongo ping failed: {type(exc).__name__}: {exc}", flush=True)
+        print(
+            f"[Watchdog] ws_closed={bot.is_closed()} latency={latency_ms}ms mongo_ok={db_ok}",
+            flush=True,
+        )
+
+
 @bot.tree.error
 async def on_app_command_error(
     interaction: discord.Interaction, error: app_commands.AppCommandError
@@ -848,12 +867,17 @@ async def setup_hook():
         if hasattr(cmd, "allowed_installs"):
             cmd.allowed_installs = DM_INSTALLS
 
-    await bot.tree.sync()
+    if os.getenv("SYNC_COMMANDS", "0") == "1":
+        await bot.tree.sync()
 
 
 @bot.event
 async def on_ready():
+    global _WATCHDOG_STARTED
     print(f"Logged in as {bot.user} (ID: {bot.user.id})", flush=True)
+    if not _WATCHDOG_STARTED:
+        _WATCHDOG_STARTED = True
+        bot.loop.create_task(_idle_watchdog())
 
 
 @bot.tree.command(name="listcreate", description="Create a new player list")
@@ -2233,6 +2257,11 @@ async def pa_no_extras_context_menu(
 
 
 async def start_health_server():
+    global _HEALTH_STARTED
+    if _HEALTH_STARTED:
+        return
+    _HEALTH_STARTED = True
+
     app = web.Application()
 
     async def health(_request: web.Request) -> web.Response:
@@ -2255,26 +2284,33 @@ async def main():
 
     await start_health_server()
 
-    backoff = 60
-    async with bot:
-        while True:
-            try:
-                print("Attempting Discord login...", flush=True)
+    backoff = 120
+    while True:
+        try:
+            print("Attempting Discord login...", flush=True)
+            async with bot:
                 await bot.start(token)
-                break
-            except discord.HTTPException as exc:
-                print(f"Discord HTTPException status={exc.status}: {exc}", flush=True)
-                if exc.status == 429:
-                    print(f"Rate limited by Discord (429). Sleeping {backoff}s...", flush=True)
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 900)
-                else:
-                    await asyncio.sleep(30)
-            except Exception as exc:
-                print(
-                    f"Unexpected login error: {type(exc).__name__}: {exc}", flush=True
-                )
+            break
+        except discord.RateLimited as exc:
+            wait_s = max(float(getattr(exc, "retry_after", backoff)), 60.0) + random.uniform(5, 20)
+            print(f"Discord RateLimited. Sleeping {wait_s:.1f}s...", flush=True)
+            await asyncio.sleep(wait_s)
+            backoff = min(backoff * 2, 1800)
+        except discord.HTTPException as exc:
+            retry_after = getattr(exc, "response", None)
+            hdr = retry_after.headers.get("Retry-After") if retry_after else None
+            print(f"Discord HTTPException status={exc.status} retry_after={hdr}: {exc}", flush=True)
+            if exc.status == 429:
+                wait_s = float(hdr) + random.uniform(5, 20) if hdr else backoff
+                wait_s = max(wait_s, 60.0)
+                print(f"Rate limited (429). Sleeping {wait_s:.1f}s...", flush=True)
+                await asyncio.sleep(wait_s)
+                backoff = min(backoff * 2, 1800)
+            else:
                 await asyncio.sleep(30)
+        except Exception as exc:
+            print(f"Unexpected login error: {type(exc).__name__}: {exc}", flush=True)
+            await asyncio.sleep(45)
 
 
 if __name__ == "__main__":
