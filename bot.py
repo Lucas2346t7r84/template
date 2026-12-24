@@ -3,6 +3,7 @@ import asyncio
 from io import BytesIO
 import operator
 import os
+from pathlib import Path
 import random
 import re
 import traceback
@@ -13,6 +14,26 @@ from discord import app_commands
 from discord.ext import commands
 from motor.motor_asyncio import AsyncIOMotorClient
 from PIL import Image, ImageDraw, ImageFont
+
+
+def load_env_file() -> None:
+    """Load key=value pairs from Wispbyte's .env without overriding existing env vars."""
+    for candidate in (Path("/home/container/.env"), Path(".env")):
+        if not candidate.exists():
+            continue
+        for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, value)
+        break
+
+
+load_env_file()
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -821,11 +842,11 @@ async def on_app_command_error(
     try:
         if interaction.response.is_done():
             await interaction.followup.send(
-                "Command hit an error — check Render logs.", ephemeral=True
+                "Command hit an error — check host logs.", ephemeral=True
             )
         else:
             await interaction.response.send_message(
-                "Command hit an error — check Render logs.", ephemeral=True
+                "Command hit an error — check host logs.", ephemeral=True
             )
     except Exception:
         pass
@@ -835,6 +856,16 @@ async def on_app_command_error(
 async def on_error(event_method: str, *args, **kwargs):
     print(f"[BotError] in {event_method}", flush=True)
     traceback.print_exc()
+
+
+@bot.event
+async def on_interaction(interaction: discord.Interaction):
+    kind = interaction.type.name
+    name = interaction.data.get("name") if isinstance(interaction.data, dict) else None
+    print(
+        f"[Interaction] type={kind} name={name} user={interaction.user.id} guild={getattr(interaction.guild, 'id', None)}",
+        flush=True,
+    )
 
 
 @bot.event
