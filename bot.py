@@ -52,10 +52,12 @@ bot = commands.Bot(
 # Optional fallback mappings if someone isn't in any shared server:
 MANUAL_IDS: dict[str, int] = {}
 
-# Only members with this role ID in a guild shared with the bot can modify lists/format feedback:
+# Full modify role (includes delete, rename, mode changes, and resets):
 ALLOWED_MODIFY_ROLE_ID = 1584370629547917403
+# Limited staff role (create, add/sub/remove, add invites, set ranks, vouch actions; no delete/reset):
+LIMITED_STAFF_ROLE_ID = 1585660941112967200
 
-# Commands shown to users without ALLOWED_MODIFY_ROLE_ID in !helptemplate / /helptemplate:
+# Commands shown to users without modify roles in !helptemplate / /helptemplate:
 PUBLIC_HELP_COMMANDS = (
     "ft",
     "pa",
@@ -69,17 +71,22 @@ PUBLIC_HELP_COMMANDS = (
     "invitesum",
     "invitetotal",
     "invitecheck",
+    "listvouchsummary",
+    "listvouchsum",
+    "listvouchtotal",
+    "listvouchcheck",
     "helptemplate",
 )
 
 mongo_client: Optional[AsyncIOMotorClient] = None
 lists_col = None
 invite_archive_col = None
+vouch_archive_col = None
 
 _LIST_CACHE_NAMES: list[str] = []
 _LIST_CACHE_TS: float = 0.0
 _USERNAME_CACHE: dict[int, tuple[str, float]] = {}
-_ROLE_CACHE: dict[int, tuple[bool, float]] = {}
+_ROLE_CACHE: dict[tuple[int, int], tuple[bool, float]] = {}
 _WATCHDOG_STARTED = False
 _HEALTH_STARTED = False
 
@@ -122,22 +129,33 @@ TTF_FONTS: dict[str, str] = {
     "comic": "fonts/ComicNeue-Regular.ttf",
 }
 
+VALID_RANKS = ("Promoted", "Safe", "Striked", "Demoted")
+VALID_VOUCH_RANKS = ("Trial", "Normal", "Senior", "Elite", "Onyx", "Vanguard")
+VOUCH_QUOTAS: dict[str, int] = {
+    "Trial": 5,
+    "Normal": 4,
+    "Senior": 3,
+    "Elite": 2,
+    "Onyx": 2,
+    "Vanguard": 2,
+}
+
 TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     "ft": {
         "usage": "Reply -> `!ft` or `/ft <text>` (or Apps -> Format Feedback)",
-        "desc": f"Turns `@username` or `<@ID>` lines into a copyable feedback template. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "desc": "Anyone can use: turns `@username` or `<@ID>` lines into a copyable feedback template.",
     },
     "listft": {
         "usage": "`/listft <list_name>`",
-        "desc": f"Builds a copyable feedback template for everyone in that list. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "desc": f"Builds a copyable feedback template for everyone in that list. Requires role `{ALLOWED_MODIFY_ROLE_ID}` or `{LIMITED_STAFF_ROLE_ID}`.",
     },
     "pa": {
         "usage": "Reply -> `!pa [all|no_extras]` or `/pa <mode> <text>` (or Apps menu)",
-        "desc": "Counts `@(...)` entries in a message. `all` counts every entry; `no_extras` ignores duplicates.",
+        "desc": "Anyone can use: counts `@(...)` entries in a message. `all` counts every entry; `no_extras` ignores duplicates.",
     },
     "font": {
         "usage": "Reply -> `!font <style>` or `/font <style> <text>`",
-        "desc": "Converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or PNG image.",
+        "desc": "Anyone can use: converts text into Unicode styles (`bold`, `italic`, `bolditalic`, `script`, `mono`, `wide`, `comic`) or PNG image.",
     },
     "math": {
         "usage": "`/math 1+1` or `!math 1+1`",
@@ -145,11 +163,11 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     },
     "helptemplate": {
         "usage": "`!helptemplate [command]` or `/helptemplate [command]`",
-        "desc": "Shows available commands (filtered by role unless you have the modify role).",
+        "desc": "Shows available commands (filtered by role unless you have a staff role).",
     },
     "listcreate": {
         "usage": "`/listcreate <name>`",
-        "desc": f"Creates a new persistent list in MongoDB with capitals preserved. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "desc": f"Creates a new persistent list in MongoDB. Allowed for `{ALLOWED_MODIFY_ROLE_ID}` and `{LIMITED_STAFF_ROLE_ID}`.",
     },
     "listrename": {
         "usage": "`/listrename <list_name> <new_name>`",
@@ -161,51 +179,75 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     },
     "listadd": {
         "usage": "`/listadd <player_id> <list_name>`",
-        "desc": f"Adds a Discord user ID (or mention) to a list. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "desc": f"Adds a Discord user ID (or mention) to a list. Allowed for `{ALLOWED_MODIFY_ROLE_ID}` and `{LIMITED_STAFF_ROLE_ID}`.",
     },
     "listremove": {
         "usage": "`/listremove <list_name>`",
-        "desc": f"Opens a pop-up dropdown menu to remove players. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "desc": f"Opens a pop-up dropdown menu to remove players. Allowed for `{ALLOWED_MODIFY_ROLE_ID}` and `{LIMITED_STAFF_ROLE_ID}`.",
     },
     "listsub": {
         "usage": "`/listsub <list_name> <player_id>`",
-        "desc": f"Subtracts/removes a player by Discord ID. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "desc": f"Subtracts/removes a player by Discord ID. Allowed for `{ALLOWED_MODIFY_ROLE_ID}` and `{LIMITED_STAFF_ROLE_ID}`.",
     },
     "listsubeasy": {
         "usage": "`/listsubeasy <list_name> <person>`",
-        "desc": f"Removes a player from a list by picking them from a dropdown (no ID pasting needed). Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "desc": f"Removes a player by picking their user ID from a dropdown. Allowed for `{ALLOWED_MODIFY_ROLE_ID}` and `{LIMITED_STAFF_ROLE_ID}`.",
     },
     "listmode": {
-        "usage": "`/listmode <list_name> <normal|invites>`",
-        "desc": f"Sets a list's mode to `invites` or `normal`. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "usage": "`/listmode <list_name> <normal|invites|vouches>`",
+        "desc": f"Sets a list's mode to `invites`, `vouches`, or `normal`. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "listinv": {
-        "usage": "`/listinv <add|sub|rank> <list_name> <user_id> [quantity] [rank] [details]`",
-        "desc": f"Adds/subtracts invites, sets rank (`Demoted`, `Safe`, `Promoted`), and optionally saves weekly `details` notes. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "usage": "`/listinv <add|sub|rank> <list_name> <user_id> [quantity] [rank] [vouch_rank] [details]`",
+        "desc": "Adds/subtracts invites, sets rank (`Promoted`, `Safe`, `Striked`, `Demoted`), or sets vouch rank (`Trial`, `Normal`, `Senior`, `Elite`, `Onyx`, `Vanguard`).",
     },
     "listsummary": {
         "usage": "`/listsummary <list_name>`",
-        "desc": "Outputs a copy-pasteable summary grouped by rank: `<@id> [X Invites] [Rank] - YM` with optional details.",
+        "desc": "Anyone can use: copy-pasteable summary grouped by rank with invites, pay, and details.",
     },
     "invitesummary": {
         "usage": "`/invitesummary <list_name>`",
-        "desc": "Shows `<@id> (X Invites) (Rank) - YM` per line (5M/invite + 10M bonus at 5+ invites).",
+        "desc": "Anyone can use: shows `<@id> (X Invites) (Rank) - YM` per line (5M/invite + 10M bonus at 5+ invites).",
     },
     "invitereset": {
         "usage": "`/invitereset <list_name|all> [person]`",
-        "desc": f"Archives invites into storage and resets invite balances (and pay) to 0 for a list, all lists, or one person. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
+        "desc": f"Archives invites into storage and resets invite balances to 0. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "invitetotal": {
         "usage": "`/invitetotal`",
-        "desc": "Shows everyone who has invited people with their total invites across resets.",
+        "desc": "Anyone can use: shows everyone who has invited people with their total invites across resets.",
     },
     "invitesum": {
         "usage": "`/invitesum <list_name> <invites|pay>`",
-        "desc": "Shows total invites or total pay (including bonuses) for a list.",
+        "desc": "Anyone can use: shows total invites or total pay (including bonuses) for a list.",
     },
     "invitecheck": {
         "usage": "`/invitecheck <list_name> [user_id]`",
-        "desc": "Checks a user's un-reset invites, rank, pay, and details in a list.",
+        "desc": "Anyone can use: checks a user's un-reset invites, rank, pay, and details in a list.",
+    },
+    "listvouch": {
+        "usage": "`/listvouch <add|sub|rank> <list_name> <user_id> [quantity] [vouch_rank] [details]`",
+        "desc": f"Adds/subtracts vouches or sets vouch rank (`Trial`->5, `Normal`->4, `Senior`->3, `Elite`/`Onyx`/`Vanguard`->2). Allowed for `{ALLOWED_MODIFY_ROLE_ID}` and `{LIMITED_STAFF_ROLE_ID}`.",
+    },
+    "listvouchsummary": {
+        "usage": "`/listvouchsummary <list_name>`",
+        "desc": "Anyone can use: summarizes a vouch list showing `Safe` or `Strike` by itself based on vouch rank quota.",
+    },
+    "listvouchsum": {
+        "usage": "`/listvouchsum <list_name>`",
+        "desc": "Anyone can use: shows total vouches for a list.",
+    },
+    "listvouchtotal": {
+        "usage": "`/listvouchtotal`",
+        "desc": "Anyone can use: shows everyone's total vouches across resets.",
+    },
+    "listvouchcheck": {
+        "usage": "`/listvouchcheck <list_name> [user_id]`",
+        "desc": "Anyone can use: checks a user's vouches, vouch rank, quota status (`Safe`/`Strike`), and details.",
+    },
+    "listvouchreset": {
+        "usage": "`/listvouchreset <list_name|all> [person]`",
+        "desc": f"Archives vouches and resets vouch balances to 0. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
     "listall": {
         "usage": "`/listall <lists|players> [ping]`",
@@ -217,7 +259,7 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     },
     "listpick": {
         "usage": "`/listpick <list_name|all> <quantity> [ping]`",
-        "desc": "Anyone can use: randomly picks `quantity` unique people from a list or `all` (deduplicated, no extra odds), with optional ping toggle.",
+        "desc": "Anyone can use: randomly picks `quantity` unique people from a list or `all`.",
     },
 }
 
@@ -235,8 +277,6 @@ _UNARY_OPS = {
     ast.USub: operator.neg,
 }
 
-VALID_RANKS = ("Promoted", "Safe", "Demoted")
-
 
 def calculate_invite_pay_m(invites: int) -> int:
     if invites <= 0:
@@ -245,6 +285,14 @@ def calculate_invite_pay_m(invites: int) -> int:
     if invites >= 5:
         pay += 10
     return pay
+
+
+def vouch_quota_for_rank(vouch_rank: str) -> int:
+    return VOUCH_QUOTAS.get(vouch_rank, 2)
+
+
+def vouch_status_label(vouches: int, vouch_rank: str) -> str:
+    return "Safe" if vouches >= vouch_quota_for_rank(vouch_rank) else "Strike"
 
 
 def normalize_invite_map(doc: dict) -> dict[str, dict]:
@@ -257,10 +305,14 @@ def normalize_invite_map(doc: dict) -> dict[str, dict]:
                 rank = entry.get("rank", "Safe")
                 if rank not in VALID_RANKS:
                     rank = "Safe"
+                vouch_rank = entry.get("vouch_rank", "Normal")
+                if vouch_rank not in VALID_VOUCH_RANKS:
+                    vouch_rank = "Normal"
                 details = str(entry.get("details", "")).strip()
                 normalized[str(uid_str)] = {
                     "invites": inv,
                     "rank": rank,
+                    "vouch_rank": vouch_rank,
                     "details": details,
                 }
     for uid in doc.get("players", []):
@@ -269,7 +321,44 @@ def normalize_invite_map(doc: dict) -> dict[str, dict]:
         except Exception:
             continue
         if key not in normalized:
-            normalized[key] = {"invites": 0, "rank": "Safe", "details": ""}
+            normalized[key] = {
+                "invites": 0,
+                "rank": "Safe",
+                "vouch_rank": "Normal",
+                "details": "",
+            }
+    return normalized
+
+
+def normalize_vouch_map(doc: dict) -> dict[str, dict]:
+    raw = doc.get("vouch_data")
+    invite_fallback = normalize_invite_map(doc)
+    normalized: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        for uid_str, entry in raw.items():
+            if isinstance(entry, dict):
+                vouches = max(0, int(entry.get("vouches", 0)))
+                vouch_rank = entry.get("vouch_rank")
+                if vouch_rank not in VALID_VOUCH_RANKS:
+                    vouch_rank = invite_fallback.get(str(uid_str), {}).get("vouch_rank", "Normal")
+                details = str(entry.get("details", "")).strip()
+                normalized[str(uid_str)] = {
+                    "vouches": vouches,
+                    "vouch_rank": vouch_rank,
+                    "details": details,
+                }
+    for uid in doc.get("players", []):
+        try:
+            key = str(int(uid))
+        except Exception:
+            continue
+        if key not in normalized:
+            vouch_rank = invite_fallback.get(key, {}).get("vouch_rank", "Normal")
+            normalized[key] = {
+                "vouches": 0,
+                "vouch_rank": vouch_rank,
+                "details": "",
+            }
     return normalized
 
 
@@ -324,9 +413,12 @@ def evaluate_pemdas(expr: str) -> tuple[str, str]:
     return normalized, formatted
 
 
-async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild] = None) -> bool:
+async def _user_has_role(
+    user: discord.abc.User, role_id: int, guild: Optional[discord.Guild] = None
+) -> bool:
     now = asyncio.get_running_loop().time()
-    cached = _ROLE_CACHE.get(user.id)
+    cache_key = (user.id, role_id)
+    cached = _ROLE_CACHE.get(cache_key)
     if cached and (now - cached[1]) < 30.0:
         return cached[0]
 
@@ -339,8 +431,8 @@ async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild]
 
     for g in guilds_to_check:
         member = g.get_member(user.id)
-        if member and any(role.id == ALLOWED_MODIFY_ROLE_ID for role in member.roles):
-            _ROLE_CACHE[user.id] = (True, now)
+        if member and any(role.id == role_id for role in member.roles):
+            _ROLE_CACHE[cache_key] = (True, now)
             return True
 
     for g in guilds_to_check[:2]:
@@ -348,12 +440,30 @@ async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild]
             member = await asyncio.wait_for(g.fetch_member(user.id), timeout=1.5)
         except Exception:
             member = None
-        if member and any(role.id == ALLOWED_MODIFY_ROLE_ID for role in member.roles):
-            _ROLE_CACHE[user.id] = (True, now)
+        if member and any(role.id == role_id for role in member.roles):
+            _ROLE_CACHE[cache_key] = (True, now)
             return True
 
-    _ROLE_CACHE[user.id] = (False, now)
+    _ROLE_CACHE[cache_key] = (False, now)
     return False
+
+
+async def has_full_modify_role(
+    user: discord.abc.User, guild: Optional[discord.Guild] = None
+) -> bool:
+    return await _user_has_role(user, ALLOWED_MODIFY_ROLE_ID, guild)
+
+
+async def has_limited_staff_role(
+    user: discord.abc.User, guild: Optional[discord.Guild] = None
+) -> bool:
+    return await _user_has_role(user, LIMITED_STAFF_ROLE_ID, guild)
+
+
+async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild] = None) -> bool:
+    if await has_full_modify_role(user, guild):
+        return True
+    return await has_limited_staff_role(user, guild)
 
 
 def normalize_list_name(name: str) -> str:
@@ -583,17 +693,10 @@ async def list_member_autocomplete(
     if not doc:
         return []
 
-    players = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
-    q = current.strip().lower().lstrip("@")
-    choices: list[app_commands.Choice[str]] = []
-    for uid in players:
-        uname = _cached_username_sync(uid)
-        display = f"@{uname} ({uid})" if uname != str(uid) else str(uid)
-        if not q or q in uname.lower() or q in str(uid):
-            choices.append(app_commands.Choice(name=display[:100], value=str(uid)))
-        if len(choices) >= 25:
-            break
-    return choices
+    players = list(dict.fromkeys(str(int(x)) for x in doc.get("players", [])))
+    q = current.strip().lstrip("<@!>").lower()
+    matches = [uid for uid in players if not q or q in uid.lower()]
+    return [app_commands.Choice(name=uid, value=uid) for uid in matches[:25]]
 
 
 async def help_command_autocomplete(
@@ -635,7 +738,10 @@ class RemovePlayersSelect(discord.ui.Select):
             return
 
         ids_to_remove = [int(v) for v in self.values]
-        unset_fields = {f"invite_data.{uid}": "" for uid in ids_to_remove}
+        unset_fields = {
+            **{f"invite_data.{uid}": "" for uid in ids_to_remove},
+            **{f"vouch_data.{uid}": "" for uid in ids_to_remove},
+        }
         update_doc: dict = {"$pull": {"players": {"$in": ids_to_remove}}}
         if unset_fields:
             update_doc["$unset"] = unset_fields
@@ -789,6 +895,12 @@ async def build_help_response(
         "invitetotal",
         "invitesum",
         "invitecheck",
+        "listvouch",
+        "listvouchsummary",
+        "listvouchsum",
+        "listvouchtotal",
+        "listvouchcheck",
+        "listvouchreset",
     }
 
     if command_name:
@@ -870,7 +982,7 @@ async def on_interaction(interaction: discord.Interaction):
 
 @bot.event
 async def setup_hook():
-    global mongo_client, lists_col, invite_archive_col
+    global mongo_client, lists_col, invite_archive_col, vouch_archive_col
     uri = os.getenv("MANGODB_URI") or os.getenv("MONGODB_URI")
     if uri:
         db_name = os.getenv("MONGODB_DB", "discord_lists")
@@ -884,10 +996,15 @@ async def setup_hook():
         db = mongo_client[db_name]
         lists_col = db["lists"]
         invite_archive_col = db["invite_archive"]
+        vouch_archive_col = db["vouch_archive"]
         await lists_col.create_index("_id")
         await lists_col.create_index("key")
         await invite_archive_col.create_index("_id")
-        print(f"Connected to MongoDB (db={db_name}, collections=lists,invite_archive).", flush=True)
+        await vouch_archive_col.create_index("_id")
+        print(
+            f"Connected to MongoDB (db={db_name}, collections=lists,invite_archive,vouch_archive).",
+            flush=True,
+        )
         await _get_cached_list_names()
     else:
         print("WARNING: MONGODB_URI is not set; /list* commands will fail.", flush=True)
@@ -945,6 +1062,7 @@ async def list_create(interaction: discord.Interaction, name: str):
             "mode": "normal",
             "players": [],
             "invite_data": {},
+            "vouch_data": {},
         }
     )
     invalidate_list_cache()
@@ -955,7 +1073,7 @@ async def list_create(interaction: discord.Interaction, name: str):
 @app_commands.describe(list_name="Current list", new_name="New name (capitals allowed)")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_rename(interaction: discord.Interaction, list_name: str, new_name: str):
-    if not await has_modify_role(interaction.user, interaction.guild):
+    if not await has_full_modify_role(interaction.user, interaction.guild):
         await interaction.response.send_message(
             "You don't have the required role to rename lists.", ephemeral=True
         )
@@ -986,17 +1104,15 @@ async def list_rename(interaction: discord.Interaction, list_name: str, new_name
         )
         return
 
-    players = doc.get("players", [])
-    mode = doc.get("mode", "normal")
-    invite_data = doc.get("invite_data", {})
     await lists_col.insert_one(
         {
             "_id": clean_new,
             "name": clean_new,
             "key": new_key,
-            "mode": mode,
-            "players": players,
-            "invite_data": invite_data,
+            "mode": doc.get("mode", "normal"),
+            "players": doc.get("players", []),
+            "invite_data": doc.get("invite_data", {}),
+            "vouch_data": doc.get("vouch_data", {}),
         }
     )
     await lists_col.delete_one({"_id": doc["_id"]})
@@ -1010,7 +1126,7 @@ async def list_rename(interaction: discord.Interaction, list_name: str, new_name
 @app_commands.describe(list_name="Choose a list to delete")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 async def list_delete(interaction: discord.Interaction, list_name: str):
-    if not await has_modify_role(interaction.user, interaction.guild):
+    if not await has_full_modify_role(interaction.user, interaction.guild):
         await interaction.response.send_message(
             "You don't have the required role to delete lists.", ephemeral=True
         )
@@ -1033,12 +1149,13 @@ async def list_delete(interaction: discord.Interaction, list_name: str):
     await interaction.response.send_message(f"Deleted list **{label}**.")
 
 
-@bot.tree.command(name="listmode", description="Set a list's mode (normal or invites)")
+@bot.tree.command(name="listmode", description="Set a list's mode (normal, invites, or vouches)")
 @app_commands.describe(list_name="Choose a list", mode="Mode for this list")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
 @app_commands.choices(
     mode=[
         app_commands.Choice(name="invites", value="invites"),
+        app_commands.Choice(name="vouches", value="vouches"),
         app_commands.Choice(name="normal", value="normal"),
     ]
 )
@@ -1047,7 +1164,7 @@ async def list_mode(
     list_name: str,
     mode: app_commands.Choice[str],
 ):
-    if not await has_modify_role(interaction.user, interaction.guild):
+    if not await has_full_modify_role(interaction.user, interaction.guild):
         await interaction.response.send_message(
             "You don't have the required role to change list modes.", ephemeral=True
         )
@@ -1066,9 +1183,16 @@ async def list_mode(
 
     label = display_list_name(doc)
     invite_data = normalize_invite_map(doc)
+    vouch_data = normalize_vouch_map(doc)
     await lists_col.update_one(
         {"_id": doc["_id"]},
-        {"$set": {"mode": mode.value, "invite_data": invite_data}},
+        {
+            "$set": {
+                "mode": mode.value,
+                "invite_data": invite_data,
+                "vouch_data": vouch_data,
+            }
+        },
     )
     await interaction.response.send_message(
         f"Set **{label}** mode to **{mode.value}**."
@@ -1084,7 +1208,8 @@ async def list_mode(
     list_name="Choose a list",
     user_id="User's Discord numeric ID or mention",
     quantity="Invite amount (required for add/sub)",
-    rank="Rank (required for rank: Demoted, Safe, Promoted)",
+    rank="Rank (Promoted, Safe, Striked, Demoted)",
+    vouch_rank="Optional vouch rank (Trial, Normal, Senior, Elite, Onyx, Vanguard)",
     details="Optional note (e.g., how well they did this week)",
 )
 @app_commands.autocomplete(list_name=list_name_autocomplete)
@@ -1095,10 +1220,12 @@ async def list_mode(
         app_commands.Choice(name="rank", value="rank"),
     ],
     rank=[
-        app_commands.Choice(name="Demoted", value="Demoted"),
-        app_commands.Choice(name="Safe", value="Safe"),
         app_commands.Choice(name="Promoted", value="Promoted"),
+        app_commands.Choice(name="Safe", value="Safe"),
+        app_commands.Choice(name="Striked", value="Striked"),
+        app_commands.Choice(name="Demoted", value="Demoted"),
     ],
+    vouch_rank=[app_commands.Choice(name=r, value=r) for r in VALID_VOUCH_RANKS],
 )
 async def list_inv(
     interaction: discord.Interaction,
@@ -1107,11 +1234,21 @@ async def list_inv(
     user_id: str,
     quantity: Optional[app_commands.Range[int, 1, 100000]] = None,
     rank: Optional[app_commands.Choice[str]] = None,
+    vouch_rank: Optional[app_commands.Choice[str]] = None,
     details: Optional[str] = None,
 ):
-    if not await has_modify_role(interaction.user, interaction.guild):
+    is_full = await has_full_modify_role(interaction.user, interaction.guild)
+    is_limited = await has_limited_staff_role(interaction.user, interaction.guild)
+    if not (is_full or is_limited):
         await interaction.response.send_message(
             "You don't have the required role to manage invites.", ephemeral=True
+        )
+        return
+
+    if is_limited and not is_full and action.value == "sub":
+        await interaction.response.send_message(
+            "Your role can add invites and set ranks, but cannot subtract invites.",
+            ephemeral=True,
         )
         return
 
@@ -1136,10 +1273,14 @@ async def list_inv(
     label = display_list_name(doc)
     invite_data = normalize_invite_map(doc)
     uid_key = str(uid)
-    entry = invite_data.get(uid_key, {"invites": 0, "rank": "Safe", "details": ""})
+    entry = invite_data.get(
+        uid_key, {"invites": 0, "rank": "Safe", "vouch_rank": "Normal", "details": ""}
+    )
 
     if details is not None:
         entry["details"] = details.strip()
+    if vouch_rank is not None:
+        entry["vouch_rank"] = vouch_rank.value
 
     if action.value in ("add", "sub"):
         if quantity is None:
@@ -1151,15 +1292,15 @@ async def list_inv(
         qty = int(quantity)
         if action.value == "add":
             entry["invites"] = int(entry["invites"]) + qty
+            update_fields: dict = {
+                f"invite_data.{uid_key}": entry,
+                "mode": "invites",
+            }
+            if vouch_rank is not None:
+                update_fields[f"vouch_data.{uid_key}.vouch_rank"] = vouch_rank.value
             await lists_col.update_one(
                 {"_id": doc["_id"]},
-                {
-                    "$addToSet": {"players": uid},
-                    "$set": {
-                        f"invite_data.{uid_key}": entry,
-                        "mode": "invites",
-                    },
-                },
+                {"$addToSet": {"players": uid}, "$set": update_fields},
             )
             msg = (
                 f"Added **+{qty}** invite(s) to <@{uid}> in **{label}** "
@@ -1178,23 +1319,25 @@ async def list_inv(
     else:
         if rank is None:
             await interaction.response.send_message(
-                "Choose a `rank` (`Demoted`, `Safe`, or `Promoted`) for `/listinv rank`.",
+                "Choose a `rank` (`Promoted`, `Safe`, `Striked`, or `Demoted`) for `/listinv rank`.",
                 ephemeral=True,
             )
             return
         entry["rank"] = rank.value
+        update_fields = {f"invite_data.{uid_key}": entry}
+        if vouch_rank is not None:
+            update_fields[f"vouch_data.{uid_key}.vouch_rank"] = vouch_rank.value
         await lists_col.update_one(
             {"_id": doc["_id"]},
-            {
-                "$addToSet": {"players": uid},
-                "$set": {f"invite_data.{uid_key}": entry},
-            },
+            {"$addToSet": {"players": uid}, "$set": update_fields},
         )
         msg = (
             f"Set <@{uid}>'s rank in **{label}** to **{rank.value}** "
             f"(**{entry['invites']}** invites)."
         )
 
+    if vouch_rank is not None:
+        msg += f"\nVouch rank: **{vouch_rank.value}**"
     if details is not None and details.strip():
         msg += f"\nDetails saved: `{details.strip()}`"
 
@@ -1224,9 +1367,7 @@ async def list_summary(interaction: discord.Interaction, list_name: str):
     label = display_list_name(doc)
     invite_data = normalize_invite_map(doc)
     if not invite_data:
-        await interaction.response.send_message(
-            f"No entries found in **{label}**."
-        )
+        await interaction.response.send_message(f"No entries found in **{label}**.")
         return
 
     await interaction.response.defer()
@@ -1374,7 +1515,7 @@ async def invite_reset(
     list_name: str,
     person: Optional[str] = None,
 ):
-    if not await has_modify_role(interaction.user, interaction.guild):
+    if not await has_full_modify_role(interaction.user, interaction.guild):
         await interaction.response.send_message(
             "You don't have the required role to reset invites.", ephemeral=True
         )
@@ -1426,12 +1567,11 @@ async def invite_reset(
                 continue
             entry = invite_data[uid_key]
             invites = int(entry.get("invites", 0))
-            rank = entry.get("rank", "Safe")
-            details = str(entry.get("details", ""))
             updated_invite_data[uid_key] = {
                 "invites": 0,
-                "rank": rank,
-                "details": details,
+                "rank": entry.get("rank", "Safe"),
+                "vouch_rank": entry.get("vouch_rank", "Normal"),
+                "details": str(entry.get("details", "")),
             }
             if invites > 0:
                 archived_entries += 1
@@ -1586,7 +1726,7 @@ async def invite_check(
     label = display_list_name(doc)
     invite_data = normalize_invite_map(doc)
     entry = invite_data.get(
-        str(target_id), {"invites": 0, "rank": "Safe", "details": ""}
+        str(target_id), {"invites": 0, "rank": "Safe", "vouch_rank": "Normal", "details": ""}
     )
     invites = int(entry.get("invites", 0))
     rank = entry.get("rank", "Safe")
@@ -1599,6 +1739,379 @@ async def invite_check(
 
     await interaction.response.send_message(
         msg,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@bot.tree.command(
+    name="listvouch",
+    description="Add, subtract, or set vouch rank/details for a user in a list",
+)
+@app_commands.describe(
+    action="add, sub, or rank",
+    list_name="Choose a list",
+    user_id="User's Discord numeric ID or mention",
+    quantity="Vouch amount (required for add/sub)",
+    vouch_rank="Trial (5), Normal (4), Senior (3), Elite/Onyx/Vanguard (2)",
+    details="Optional note",
+)
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+@app_commands.choices(
+    action=[
+        app_commands.Choice(name="add", value="add"),
+        app_commands.Choice(name="sub", value="sub"),
+        app_commands.Choice(name="rank", value="rank"),
+    ],
+    vouch_rank=[app_commands.Choice(name=r, value=r) for r in VALID_VOUCH_RANKS],
+)
+async def list_vouch(
+    interaction: discord.Interaction,
+    action: app_commands.Choice[str],
+    list_name: str,
+    user_id: str,
+    quantity: Optional[app_commands.Range[int, 1, 100000]] = None,
+    vouch_rank: Optional[app_commands.Choice[str]] = None,
+    details: Optional[str] = None,
+):
+    if not await has_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to manage vouches.", ephemeral=True
+        )
+        return
+
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    uid = parse_discord_id(user_id)
+    if uid is None:
+        await interaction.response.send_message(
+            "Enter a valid numeric Discord user ID or mention.", ephemeral=True
+        )
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    vouch_data = normalize_vouch_map(doc)
+    uid_key = str(uid)
+    entry = vouch_data.get(uid_key, {"vouches": 0, "vouch_rank": "Normal", "details": ""})
+
+    if vouch_rank is not None:
+        entry["vouch_rank"] = vouch_rank.value
+    if details is not None:
+        entry["details"] = details.strip()
+
+    if action.value in ("add", "sub"):
+        if quantity is None:
+            await interaction.response.send_message(
+                f"Provide `quantity` when using `/listvouch {action.value}`.",
+                ephemeral=True,
+            )
+            return
+        qty = int(quantity)
+        if action.value == "add":
+            entry["vouches"] = int(entry["vouches"]) + qty
+            await lists_col.update_one(
+                {"_id": doc["_id"]},
+                {
+                    "$addToSet": {"players": uid},
+                    "$set": {
+                        f"vouch_data.{uid_key}": entry,
+                        "mode": "vouches",
+                    },
+                },
+            )
+            status = vouch_status_label(entry["vouches"], entry["vouch_rank"])
+            msg = (
+                f"Added **+{qty}** vouch(es) to <@{uid}> in **{label}** "
+                f"(now **{entry['vouches']}** vouches, rank: **{entry['vouch_rank']}**, status: **{status}**)."
+            )
+        else:
+            entry["vouches"] = max(0, int(entry["vouches"]) - qty)
+            await lists_col.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {f"vouch_data.{uid_key}": entry}},
+            )
+            status = vouch_status_label(entry["vouches"], entry["vouch_rank"])
+            msg = (
+                f"Subtracted **-{qty}** vouch(es) from <@{uid}> in **{label}** "
+                f"(now **{entry['vouches']}** vouches, rank: **{entry['vouch_rank']}**, status: **{status}**)."
+            )
+    else:
+        if vouch_rank is None:
+            await interaction.response.send_message(
+                "Choose a `vouch_rank` for `/listvouch rank`.", ephemeral=True
+            )
+            return
+        entry["vouch_rank"] = vouch_rank.value
+        await lists_col.update_one(
+            {"_id": doc["_id"]},
+            {"$addToSet": {"players": uid}, "$set": {f"vouch_data.{uid_key}": entry}},
+        )
+        status = vouch_status_label(entry["vouches"], entry["vouch_rank"])
+        msg = (
+            f"Set <@{uid}>'s vouch rank in **{label}** to **{vouch_rank.value}** "
+            f"(**{entry['vouches']}** vouches, status: **{status}**)."
+        )
+
+    if details is not None and details.strip():
+        msg += f"\nDetails saved: `{details.strip()}`"
+
+    await interaction.response.send_message(
+        msg, allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
+@bot.tree.command(
+    name="listvouchsummary",
+    description="Summarize a vouch list showing Safe or Strike by itself",
+)
+@app_commands.describe(list_name="Choose a list")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def list_vouch_summary(interaction: discord.Interaction, list_name: str):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    vouch_data = normalize_vouch_map(doc)
+    if not vouch_data:
+        await interaction.response.send_message(f"No vouch entries found in **{label}**.")
+        return
+
+    await interaction.response.defer()
+    lines: list[str] = []
+    for uid_key in sorted(vouch_data.keys(), key=lambda s: int(s)):
+        entry = vouch_data[uid_key]
+        vouches = int(entry.get("vouches", 0))
+        vouch_rank = entry.get("vouch_rank", "Normal")
+        status = vouch_status_label(vouches, vouch_rank)
+        line = f"<@{uid_key}> [{vouches} {'Vouch' if vouches == 1 else 'Vouches'}] [{vouch_rank}] - {status}"
+        note = str(entry.get("details", "")).strip()
+        if note:
+            line += f" | {note}"
+        lines.append(line)
+
+    await send_followup_lines(interaction, lines, ping=False)
+
+
+@bot.tree.command(
+    name="listvouchsum",
+    description="Show total vouches for a list",
+)
+@app_commands.describe(list_name="Choose a list")
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def list_vouch_sum(interaction: discord.Interaction, list_name: str):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    vouch_data = normalize_vouch_map(doc)
+    total = sum(int(e.get("vouches", 0)) for e in vouch_data.values())
+    await interaction.response.send_message(f"**{label}** total vouches: **{total}**")
+
+
+@bot.tree.command(
+    name="listvouchtotal",
+    description="Show everyone's total vouches across resets",
+)
+async def list_vouch_total(interaction: discord.Interaction):
+    if lists_col is None or vouch_archive_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    await interaction.response.defer()
+    totals: dict[str, int] = {}
+
+    async for arch in vouch_archive_col.find({}):
+        uid_key = str(arch["_id"])
+        totals[uid_key] = totals.get(uid_key, 0) + int(arch.get("total_vouches", 0))
+
+    async for doc in lists_col.find({}):
+        vouch_data = normalize_vouch_map(doc)
+        for uid_key, entry in vouch_data.items():
+            v = int(entry.get("vouches", 0))
+            if v > 0:
+                totals[uid_key] = totals.get(uid_key, 0) + v
+
+    non_zero = [(uid, v) for uid, v in totals.items() if v > 0]
+    if not non_zero:
+        await interaction.followup.send("No users with vouches found yet.")
+        return
+
+    non_zero.sort(key=lambda pair: (-pair[1], int(pair[0])))
+    lines = [
+        f"<@{uid}> — **{v}** total {'vouch' if v == 1 else 'vouches'}"
+        for uid, v in non_zero
+    ]
+    await send_followup_lines(interaction, lines, ping=False)
+
+
+@bot.tree.command(
+    name="listvouchcheck",
+    description="Check a user's vouches, vouch rank, quota status, and details in a list",
+)
+@app_commands.describe(
+    list_name="Choose a list",
+    user_id="Discord user ID or mention (defaults to you)",
+)
+@app_commands.autocomplete(list_name=list_name_autocomplete)
+async def list_vouch_check(
+    interaction: discord.Interaction,
+    list_name: str,
+    user_id: Optional[str] = None,
+):
+    if lists_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    target_id = interaction.user.id
+    if user_id:
+        parsed = parse_discord_id(user_id)
+        if parsed is None:
+            await interaction.response.send_message(
+                "Enter a valid numeric Discord user ID or mention.", ephemeral=True
+            )
+            return
+        target_id = parsed
+
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message(
+            f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+        )
+        return
+
+    label = display_list_name(doc)
+    vouch_data = normalize_vouch_map(doc)
+    entry = vouch_data.get(
+        str(target_id), {"vouches": 0, "vouch_rank": "Normal", "details": ""}
+    )
+    vouches = int(entry.get("vouches", 0))
+    vouch_rank = entry.get("vouch_rank", "Normal")
+    quota = vouch_quota_for_rank(vouch_rank)
+    status = vouch_status_label(vouches, vouch_rank)
+    note = str(entry.get("details", "")).strip()
+
+    msg = (
+        f"<@{target_id}> in **{label}**: **{vouches}/{quota}** vouches | "
+        f"Rank: **{vouch_rank}** | **{status}**"
+    )
+    if note:
+        msg += f"\nDetails: {note}"
+
+    await interaction.response.send_message(
+        msg, allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
+@bot.tree.command(
+    name="listvouchreset",
+    description="Archive vouches into storage and reset vouch balances to 0",
+)
+@app_commands.describe(
+    list_name="Choose a list or 'all'",
+    person="Optional: Discord user ID or mention to reset only that person",
+)
+@app_commands.autocomplete(list_name=list_pick_autocomplete)
+async def list_vouch_reset(
+    interaction: discord.Interaction,
+    list_name: str,
+    person: Optional[str] = None,
+):
+    if not await has_full_modify_role(interaction.user, interaction.guild):
+        await interaction.response.send_message(
+            "You don't have the required role to reset vouches.", ephemeral=True
+        )
+        return
+
+    if lists_col is None or vouch_archive_col is None:
+        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
+        return
+
+    target_uid: Optional[int] = None
+    if person:
+        target_uid = parse_discord_id(person)
+        if target_uid is None:
+            await interaction.response.send_message(
+                "Enter a valid numeric Discord user ID or mention for `person`.",
+                ephemeral=True,
+            )
+            return
+
+    if normalize_list_key(list_name) == "all":
+        docs = [doc async for doc in lists_col.find({})]
+        scope_label = "all lists"
+    else:
+        doc = await find_list_doc(list_name)
+        if not doc:
+            await interaction.response.send_message(
+                f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
+            )
+            return
+        docs = [doc]
+        scope_label = f"**{display_list_name(doc)}**"
+
+    archived_entries = 0
+    for doc in docs:
+        label = display_list_name(doc)
+        vouch_data = normalize_vouch_map(doc)
+        updated_vouch_data = dict(vouch_data)
+        keys_to_reset = (
+            [str(target_uid)] if target_uid is not None else list(vouch_data.keys())
+        )
+        for uid_key in keys_to_reset:
+            if uid_key not in vouch_data:
+                continue
+            entry = vouch_data[uid_key]
+            vouches = int(entry.get("vouches", 0))
+            updated_vouch_data[uid_key] = {
+                "vouches": 0,
+                "vouch_rank": entry.get("vouch_rank", "Normal"),
+                "details": str(entry.get("details", "")),
+            }
+            if vouches > 0:
+                archived_entries += 1
+                archive_doc = await vouch_archive_col.find_one({"_id": uid_key})
+                prev_list_total = int(
+                    (archive_doc or {}).get("list_totals", {}).get(label, 0)
+                )
+                await vouch_archive_col.update_one(
+                    {"_id": uid_key},
+                    {
+                        "$inc": {"total_vouches": vouches},
+                        "$set": {f"list_totals.{label}": prev_list_total + vouches},
+                    },
+                    upsert=True,
+                )
+        await lists_col.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"vouch_data": updated_vouch_data}},
+        )
+
+    await interaction.response.send_message(
+        f"Reset vouches to **0** for {scope_label} and archived **{archived_entries}** non-zero record(s).",
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
@@ -1648,8 +2161,13 @@ async def list_add(interaction: discord.Interaction, player_id: str, list_name: 
             "$addToSet": {"players": uid},
             "$set": {
                 f"invite_data.{uid}": doc.get("invite_data", {}).get(
-                    str(uid), {"invites": 0, "rank": "Safe", "details": ""}
-                )
+                    str(uid),
+                    {"invites": 0, "rank": "Safe", "vouch_rank": "Normal", "details": ""},
+                ),
+                f"vouch_data.{uid}": doc.get("vouch_data", {}).get(
+                    str(uid),
+                    {"vouches": 0, "vouch_rank": "Normal", "details": ""},
+                ),
             },
         },
     )
@@ -1751,7 +2269,7 @@ async def list_sub(interaction: discord.Interaction, list_name: str, player_id: 
         {"_id": doc["_id"]},
         {
             "$pull": {"players": uid},
-            "$unset": {f"invite_data.{uid}": ""},
+            "$unset": {f"invite_data.{uid}": "", f"vouch_data.{uid}": ""},
         },
     )
     uname = await resolve_username(uid)
@@ -1763,11 +2281,11 @@ async def list_sub(interaction: discord.Interaction, list_name: str, player_id: 
 
 @bot.tree.command(
     name="listsubeasy",
-    description="Remove a person from a list by picking them from options (no ID needed)",
+    description="Remove a person from a list by picking their user ID",
 )
 @app_commands.describe(
     list_name="Choose a list",
-    person="Pick the person to remove",
+    person="Pick the user ID to remove",
 )
 @app_commands.autocomplete(
     list_name=list_name_autocomplete,
@@ -1787,7 +2305,7 @@ async def list_sub_easy(interaction: discord.Interaction, list_name: str, person
     uid = parse_discord_id(person)
     if uid is None:
         await interaction.response.send_message(
-            "Pick a valid person from the dropdown list.", ephemeral=True
+            "Pick a valid user ID from the dropdown list.", ephemeral=True
         )
         return
 
@@ -1812,12 +2330,11 @@ async def list_sub_easy(interaction: discord.Interaction, list_name: str, person
         {"_id": doc["_id"]},
         {
             "$pull": {"players": uid},
-            "$unset": {f"invite_data.{uid}": ""},
+            "$unset": {f"invite_data.{uid}": "", f"vouch_data.{uid}": ""},
         },
     )
-    uname = await resolve_username(uid)
     await interaction.response.send_message(
-        f"Removed <@{uid}> (@{uname}) from **{label}**.",
+        f"Removed `{uid}` (<@{uid}>) from **{label}**.",
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
@@ -2052,12 +2569,6 @@ async def slash_font(interaction: discord.Interaction, style: str, text: str):
 @bot.tree.command(name="ft", description="Build a feedback template from pasted @username or <@ID> lines")
 @app_commands.describe(text="Lines starting with @username or <@ID>")
 async def slash_ft(interaction: discord.Interaction, text: str):
-    if not await has_modify_role(interaction.user, interaction.guild):
-        await interaction.response.send_message(
-            "You don't have the required role to format feedback.", ephemeral=True
-        )
-        return
-
     template, unresolved = build_feedback_template(text, bot.guilds)
     if not template:
         await interaction.response.send_message(
@@ -2122,12 +2633,6 @@ async def slash_help_template(
 
 @bot.command(name="ft")
 async def feedback_template(ctx: commands.Context):
-    if not await has_modify_role(ctx.author, ctx.guild):
-        await ctx.reply(
-            "You don't have the required role to use `!ft`.", delete_after=8
-        )
-        return
-
     if not ctx.message.reference:
         await ctx.reply(
             "Reply to a message with `@username` on each line using `!ft`.",
@@ -2246,12 +2751,6 @@ async def help_template(ctx: commands.Context, command_name: str | None = None):
 async def format_context_menu(
     interaction: discord.Interaction, message: discord.Message
 ):
-    if not await has_modify_role(interaction.user, interaction.guild):
-        await interaction.response.send_message(
-            "You don't have the required role to format feedback.", ephemeral=True
-        )
-        return
-
     template, unresolved = build_feedback_template(message.content, bot.guilds)
     if not template:
         await interaction.response.send_message(
