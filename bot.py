@@ -1407,7 +1407,6 @@ async def list_vouch_reset(interaction: discord.Interaction, list_name: str, per
     docs = [d for d in docs if d]
     archived = 0
     for doc in docs:
-        label = display_list_name(doc)
         vmap = normalize_vouch_map(doc)
         keys = [str(target_uid)] if target_uid is not None else list(vmap.keys())
         for k in keys:
