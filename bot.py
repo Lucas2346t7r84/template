@@ -1,5 +1,6 @@
 import ast
 import asyncio
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import operator
 import os
@@ -57,6 +58,9 @@ ALLOWED_MODIFY_ROLE_ID = 1584370629547917403
 # Limited staff role (create, add/sub/remove, add invites, set ranks, vouch actions; no delete/reset):
 LIMITED_STAFF_ROLE_ID = 1585660941112967200
 
+AUDIT_RETENTION_DAYS = 7
+LOG_PAGE_SIZE = 5
+
 # Commands shown to users without modify roles in !helptemplate / /helptemplate:
 PUBLIC_HELP_COMMANDS = (
     "ft",
@@ -76,12 +80,16 @@ PUBLIC_HELP_COMMANDS = (
     "listvouchtotal",
     "listvouchcheck",
     "helptemplate",
+    "slap",
+    "kill",
 )
 
 mongo_client: Optional[AsyncIOMotorClient] = None
 lists_col = None
 invite_archive_col = None
 vouch_archive_col = None
+audit_log_col = None
+counters_col = None
 
 _LIST_CACHE_NAMES: list[str] = []
 _LIST_CACHE_TS: float = 0.0
@@ -139,6 +147,27 @@ VOUCH_QUOTAS: dict[str, int] = {
     "Onyx": 2,
     "Vanguard": 2,
 }
+
+SLAP_LINES = (
+    "{actor} slaps {target}!! Deserves it!",
+    "{actor} gives {target} a massive open-palm wake-up call!",
+    "{actor} slap-combos {target} straight into next week!",
+    "{actor} lands a crisp slap on {target}!",
+)
+
+KILL_LINES = (
+    "{actor} eliminates {target} in one hit!! GG!",
+    "{actor} drops an anvil on {target}!",
+    "{actor} sends {target} back to the lobby!",
+    "{actor} hits {target} with a critical strike!",
+)
+
+SLAP_MEDIA: tuple[str, ...] = (
+    "https://cdn.weeb.sh/images/rJgTQ1tvb.gif",
+    "https://cdn.weeb.sh/images/ByTR7kFwW.gif",
+    "https://cdn.weeb.sh/images/ByHUMRNR-.gif",
+)
+KILL_MEDIA: tuple[str, ...] = ()
 
 TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     "ft": {
@@ -249,6 +278,10 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "usage": "`/listvouchreset <list_name|all> [person]`",
         "desc": f"Archives vouches and resets vouch balances to 0. Requires role `{ALLOWED_MODIFY_ROLE_ID}`.",
     },
+    "listlog": {
+        "usage": "`/listlog [person|all]`",
+        "desc": f"Shows 7-day list edit logs with paging and per-transaction undo. Undo requires `{ALLOWED_MODIFY_ROLE_ID}`.",
+    },
     "listall": {
         "usage": "`/listall <lists|players> [ping]`",
         "desc": "Anyone can use: shows all lists or unique players across all lists.",
@@ -260,6 +293,14 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     "listpick": {
         "usage": "`/listpick <list_name|all> <quantity> [ping]`",
         "desc": "Anyone can use: randomly picks `quantity` unique people from a list or `all`.",
+    },
+    "slap": {
+        "usage": "`/slap <player>`",
+        "desc": "Anyone can use: OwO-style slap embed with animated GIFs.",
+    },
+    "kill": {
+        "usage": "`/kill <player>`",
+        "desc": "Anyone can use: OwO-style takedown embed.",
     },
 }
 
@@ -276,6 +317,57 @@ _UNARY_OPS = {
     ast.UAdd: operator.pos,
     ast.USub: operator.neg,
 }
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _is_expired(created_at: Optional[datetime]) -> bool:
+    if not isinstance(created_at, datetime):
+        return True
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return (_utc_now() - created_at) > timedelta(days=AUDIT_RETENTION_DAYS)
+
+
+async def _next_tx_number() -> int:
+    if counters_col is None:
+        return 0
+    doc = await counters_col.find_one_and_update(
+        {"_id": "list_tx_seq"},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=True,
+    )
+    return int((doc or {}).get("seq", 1))
+
+
+async def record_list_audit(
+    actor_id: int,
+    action: str,
+    list_name: str,
+    summary: str,
+    snapshot: dict,
+) -> Optional[int]:
+    if audit_log_col is None:
+        return None
+    tx_num = await _next_tx_number()
+    now = _utc_now()
+    await audit_log_col.insert_one(
+        {
+            "tx_num": tx_num,
+            "actor_id": int(actor_id),
+            "action": action,
+            "list_name": list_name,
+            "summary": summary,
+            "snapshot": snapshot,
+            "reverted": False,
+            "created_at": now,
+            "expires_at": now + timedelta(days=AUDIT_RETENTION_DAYS),
+        }
+    )
+    return tx_num
 
 
 def calculate_invite_pay_m(invites: int) -> int:
@@ -461,18 +553,14 @@ async def has_limited_staff_role(
 
 
 async def has_modify_role(user: discord.abc.User, guild: Optional[discord.Guild] = None) -> bool:
-    if await has_full_modify_role(user, guild):
-        return True
-    return await has_limited_staff_role(user, guild)
+    return await has_full_modify_role(user, guild) or await has_limited_staff_role(user, guild)
 
 
 def normalize_list_name(name: str) -> str:
-    """Preserves casing while collapsing extra whitespace."""
     return " ".join(name.strip().split())
 
 
 def normalize_list_key(name: str) -> str:
-    """Case-insensitive lookup key for matching existing lists."""
     return normalize_list_name(name).lower()
 
 
@@ -488,16 +576,11 @@ async def find_list_doc(name: str, projection: Optional[dict] = None) -> Optiona
         return None
     clean = normalize_list_name(name)
     key = normalize_list_key(clean)
-
-    doc = await lists_col.find_one({"_id": clean}, projection)
-    if doc:
-        return doc
-
-    doc = await lists_col.find_one({"key": key}, projection)
-    if doc:
-        return doc
-
-    return await lists_col.find_one({"_id": key}, projection)
+    for query in ({"_id": clean}, {"key": key}, {"_id": key}):
+        doc = await lists_col.find_one(query, projection)
+        if doc:
+            return doc
+    return None
 
 
 def parse_discord_id(raw: str) -> Optional[int]:
@@ -713,6 +796,229 @@ async def help_command_autocomplete(
     return [app_commands.Choice(name=k, value=k) for k in matches[:25]]
 
 
+async def _revert_audit_doc(log_doc: dict) -> tuple[bool, str]:
+    if lists_col is None or audit_log_col is None:
+        return False, "MongoDB is not connected."
+
+    if log_doc.get("reverted"):
+        return False, f"Transaction `#{log_doc.get('tx_num')}` has already been undone."
+
+    if _is_expired(log_doc.get("created_at")):
+        return False, "unrevertable"
+
+    action = log_doc.get("action", "")
+    snap = log_doc.get("snapshot") or {}
+    tx_num = log_doc.get("tx_num")
+
+    if action == "create":
+        doc_id = snap.get("_id")
+        if doc_id is not None:
+            await lists_col.delete_one({"_id": doc_id})
+            invalidate_list_cache()
+    elif action == "delete":
+        doc_copy = dict(snap)
+        if "_id" in doc_copy:
+            await lists_col.replace_one({"_id": doc_copy["_id"]}, doc_copy, upsert=True)
+            invalidate_list_cache()
+    elif action == "rename":
+        old_doc = snap.get("old_doc")
+        new_id = snap.get("new_id")
+        if old_doc and new_id is not None:
+            await lists_col.replace_one({"_id": old_doc["_id"]}, old_doc, upsert=True)
+            await lists_col.delete_one({"_id": new_id})
+            invalidate_list_cache()
+    elif action == "mode":
+        doc_id = snap.get("_id")
+        if doc_id is not None:
+            await lists_col.update_one(
+                {"_id": doc_id}, {"$set": {"mode": snap.get("old_mode", "normal")}}
+            )
+    elif action in ("add_player", "remove_player", "invite_edit", "vouch_edit"):
+        doc_id = snap.get("_id")
+        if doc_id is not None:
+            update_fields: dict = {}
+            if "players" in snap:
+                update_fields["players"] = snap["players"]
+            if "invite_data" in snap:
+                update_fields["invite_data"] = snap["invite_data"]
+            if "vouch_data" in snap:
+                update_fields["vouch_data"] = snap["vouch_data"]
+            if update_fields:
+                await lists_col.update_one({"_id": doc_id}, {"$set": update_fields})
+    else:
+        return False, "unrevertable"
+
+    await audit_log_col.update_one(
+        {"_id": log_doc["_id"]},
+        {"$set": {"reverted": True, "reverted_at": _utc_now()}},
+    )
+    return True, f"Undid transaction `#{tx_num}` ({log_doc.get('summary', action)})."
+
+
+class ListLogView(discord.ui.View):
+    def __init__(
+        self,
+        owner_id: int,
+        filter_mode: str,
+        target_actor_id: Optional[int],
+        page: int,
+        total_pages: int,
+        page_docs: list[dict],
+    ):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.filter_mode = filter_mode
+        self.target_actor_id = target_actor_id
+        self.page = page
+        self.total_pages = max(1, total_pages)
+        self.page_docs = page_docs
+
+        prev_btn = discord.ui.Button(
+            label="Prev", style=discord.ButtonStyle.secondary, disabled=(page <= 0)
+        )
+        prev_btn.callback = self._on_prev
+        self.add_item(prev_btn)
+
+        next_btn = discord.ui.Button(
+            label="Next",
+            style=discord.ButtonStyle.secondary,
+            disabled=(page >= self.total_pages - 1),
+        )
+        next_btn.callback = self._on_next
+        self.add_item(next_btn)
+
+        for doc in page_docs[:LOG_PAGE_SIZE]:
+            tx_num = doc.get("tx_num", "?")
+            btn = discord.ui.Button(
+                emoji="🗑️",
+                label=f"Undo #{tx_num}",
+                style=discord.ButtonStyle.danger,
+                disabled=bool(doc.get("reverted")),
+            )
+            btn.callback = self._make_undo_callback(doc["_id"])
+            self.add_item(btn)
+
+    async def _query_page(self, new_page: int):
+        query: dict = {}
+        if self.filter_mode == "person" and self.target_actor_id is not None:
+            query["actor_id"] = self.target_actor_id
+        total = await audit_log_col.count_documents(query)
+        total_pages = max(1, (total + LOG_PAGE_SIZE - 1) // LOG_PAGE_SIZE)
+        clamped = max(0, min(new_page, total_pages - 1))
+        cursor = (
+            audit_log_col.find(query)
+            .sort("tx_num", -1)
+            .skip(clamped * LOG_PAGE_SIZE)
+            .limit(LOG_PAGE_SIZE)
+        )
+        docs = [d async for d in cursor]
+        return docs, clamped, total, total_pages
+
+    def _build_embed(
+        self, docs: list[dict], page: int, total: int, total_pages: int
+    ) -> discord.Embed:
+        scope = "all" if self.filter_mode == "all" else f"<@{self.target_actor_id}>"
+        embed = discord.Embed(
+            title=f"List Audit Log ({scope})",
+            description=f"Page {page + 1}/{total_pages} • {total} log(s) (kept for {AUDIT_RETENTION_DAYS} days)",
+            color=discord.Color.blurple(),
+        )
+        if not docs:
+            embed.add_field(name="Empty", value="No list edits found.", inline=False)
+            return embed
+        for doc in docs:
+            tx = doc.get("tx_num", "?")
+            actor = doc.get("actor_id", 0)
+            summary = doc.get("summary", doc.get("action", "edit"))
+            created = doc.get("created_at")
+            ts_str = (
+                created.strftime("%Y-%m-%d %H:%M UTC")
+                if isinstance(created, datetime)
+                else "unknown"
+            )
+            expired = _is_expired(created)
+            status = (
+                " (UNDONE)"
+                if doc.get("reverted")
+                else (" (EXPIRED)" if expired else "")
+            )
+            embed.add_field(
+                name=f"#{tx} • <@{actor}> • {ts_str}{status}",
+                value=summary[:1024],
+                inline=False,
+            )
+        return embed
+
+    async def _on_prev(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Only the requester can turn pages.", ephemeral=True
+            )
+            return
+        docs, clamped, total, total_pages = await self._query_page(self.page - 1)
+        new_view = ListLogView(
+            self.owner_id,
+            self.filter_mode,
+            self.target_actor_id,
+            clamped,
+            total_pages,
+            docs,
+        )
+        await interaction.response.edit_message(
+            embed=self._build_embed(docs, clamped, total, total_pages), view=new_view
+        )
+
+    async def _on_next(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Only the requester can turn pages.", ephemeral=True
+            )
+            return
+        docs, clamped, total, total_pages = await self._query_page(self.page + 1)
+        new_view = ListLogView(
+            self.owner_id,
+            self.filter_mode,
+            self.target_actor_id,
+            clamped,
+            total_pages,
+            docs,
+        )
+        await interaction.response.edit_message(
+            embed=self._build_embed(docs, clamped, total, total_pages), view=new_view
+        )
+
+    def _make_undo_callback(self, doc_id):
+        async def _callback(interaction: discord.Interaction):
+            if not await has_full_modify_role(interaction.user, interaction.guild):
+                await interaction.response.send_message(
+                    "Only full admins can undo list transactions.", ephemeral=True
+                )
+                return
+            log_doc = await audit_log_col.find_one({"_id": doc_id})
+            if not log_doc:
+                await interaction.response.send_message("unrevertable", ephemeral=True)
+                return
+            ok, msg = await _revert_audit_doc(log_doc)
+            if not ok:
+                await interaction.response.send_message(msg, ephemeral=True)
+                return
+            docs, clamped, total, total_pages = await self._query_page(self.page)
+            new_view = ListLogView(
+                self.owner_id,
+                self.filter_mode,
+                self.target_actor_id,
+                clamped,
+                total_pages,
+                docs,
+            )
+            await interaction.response.edit_message(
+                embed=self._build_embed(docs, clamped, total, total_pages), view=new_view
+            )
+            await interaction.followup.send(msg, ephemeral=True)
+
+        return _callback
+
+
 class RemovePlayersSelect(discord.ui.Select):
     def __init__(self, doc_id, list_label: str, options: list[discord.SelectOption]):
         self.doc_id = doc_id
@@ -737,6 +1043,18 @@ class RemovePlayersSelect(discord.ui.Select):
             )
             return
 
+        doc = await lists_col.find_one({"_id": self.doc_id})
+        if not doc:
+            await interaction.response.send_message("List not found.", ephemeral=True)
+            return
+
+        prev_snapshot = {
+            "_id": doc["_id"],
+            "players": list(doc.get("players", [])),
+            "invite_data": normalize_invite_map(doc),
+            "vouch_data": normalize_vouch_map(doc),
+        }
+
         ids_to_remove = [int(v) for v in self.values]
         unset_fields = {
             **{f"invite_data.{uid}": "" for uid in ids_to_remove},
@@ -747,6 +1065,13 @@ class RemovePlayersSelect(discord.ui.Select):
             update_doc["$unset"] = unset_fields
 
         await lists_col.update_one({"_id": self.doc_id}, update_doc)
+        await record_list_audit(
+            interaction.user.id,
+            "remove_player",
+            self.list_label,
+            f"Removed {len(ids_to_remove)} player(s) from **{self.list_label}**.",
+            prev_snapshot,
+        )
 
         usernames = await resolve_usernames_bulk(ids_to_remove)
         removed_lines = [
@@ -901,6 +1226,9 @@ async def build_help_response(
         "listvouchtotal",
         "listvouchcheck",
         "listvouchreset",
+        "listlog",
+        "slap",
+        "kill",
     }
 
     if command_name:
@@ -924,6 +1252,36 @@ async def build_help_response(
         prefix = "/" if name.startswith("list") or name in slash_cmds else "!"
         lines.append(f"**{prefix}{name}** — {info['usage']}\n{info['desc']}")
     return (None, lines)
+
+
+def _format_target_label(player: str, guild: Optional[discord.Guild]) -> str:
+    raw = player.strip()
+    uid = parse_discord_id(raw)
+    if uid is not None:
+        member = guild.get_member(uid) if guild else None
+        user = member or bot.get_user(uid)
+        return user.display_name if user else str(uid)
+    return raw[:120]
+
+
+async def _send_owo_action(
+    interaction: discord.Interaction,
+    player: str,
+    lines: tuple[str, ...],
+    media_pool: tuple[str, ...],
+):
+    target_label = _format_target_label(player, interaction.guild)
+    actor_name = interaction.user.display_name
+    phrase = random.choice(lines).format(actor=actor_name, target=target_label)
+
+    embed = discord.Embed(description=phrase, color=discord.Color.from_rgb(43, 45, 49))
+    embed.set_author(name=actor_name, icon_url=interaction.user.display_avatar.url)
+    if media_pool:
+        embed.set_image(url=random.choice(media_pool))
+
+    await interaction.response.send_message(
+        embed=embed, allowed_mentions=discord.AllowedMentions.none()
+    )
 
 
 async def _idle_watchdog():
@@ -982,7 +1340,7 @@ async def on_interaction(interaction: discord.Interaction):
 
 @bot.event
 async def setup_hook():
-    global mongo_client, lists_col, invite_archive_col, vouch_archive_col
+    global mongo_client, lists_col, invite_archive_col, vouch_archive_col, audit_log_col, counters_col
     uri = os.getenv("MANGODB_URI") or os.getenv("MONGODB_URI")
     if uri:
         db_name = os.getenv("MONGODB_DB", "discord_lists")
@@ -997,12 +1355,17 @@ async def setup_hook():
         lists_col = db["lists"]
         invite_archive_col = db["invite_archive"]
         vouch_archive_col = db["vouch_archive"]
+        audit_log_col = db["list_audit_log"]
+        counters_col = db["counters"]
         await lists_col.create_index("_id")
         await lists_col.create_index("key")
         await invite_archive_col.create_index("_id")
         await vouch_archive_col.create_index("_id")
+        await audit_log_col.create_index("tx_num")
+        await audit_log_col.create_index("actor_id")
+        await audit_log_col.create_index("expires_at", expireAfterSeconds=0)
         print(
-            f"Connected to MongoDB (db={db_name}, collections=lists,invite_archive,vouch_archive).",
+            f"Connected to MongoDB (db={db_name}, collections=lists,invite_archive,vouch_archive,list_audit_log).",
             flush=True,
         )
         await _get_cached_list_names()
@@ -1026,6 +1389,53 @@ async def on_ready():
     if not _WATCHDOG_STARTED:
         _WATCHDOG_STARTED = True
         bot.loop.create_task(_idle_watchdog())
+
+
+@bot.tree.command(name="slap", description="Slap a player (OwO style)")
+@app_commands.describe(player="Mention, user ID, or name to slap")
+async def slash_slap(interaction: discord.Interaction, player: str):
+    await _send_owo_action(interaction, player, SLAP_LINES, SLAP_MEDIA)
+
+
+@bot.tree.command(name="kill", description="Take out a player (OwO style)")
+@app_commands.describe(player="Mention, user ID, or name to take out")
+async def slash_kill(interaction: discord.Interaction, player: str):
+    await _send_owo_action(interaction, player, KILL_LINES, KILL_MEDIA)
+
+
+@bot.tree.command(name="listlog", description="View 7-day list edit logs with paging and undo")
+@app_commands.describe(person="User ID/mention, or leave blank / 'all' for everyone")
+async def slash_listlog(interaction: discord.Interaction, person: Optional[str] = None):
+    if audit_log_col is None:
+        await interaction.response.send_message("MongoDB is not connected.", ephemeral=True)
+        return
+
+    filter_mode = "all"
+    target_actor_id: Optional[int] = None
+    query: dict = {}
+
+    if person and person.strip().lower() != "all":
+        uid = parse_discord_id(person)
+        if uid is None:
+            await interaction.response.send_message(
+                "Enter a valid user ID, mention, or `all`.", ephemeral=True
+            )
+            return
+        filter_mode = "person"
+        target_actor_id = uid
+        query["actor_id"] = uid
+
+    total = await audit_log_col.count_documents(query)
+    total_pages = max(1, (total + LOG_PAGE_SIZE - 1) // LOG_PAGE_SIZE)
+    cursor = audit_log_col.find(query).sort("tx_num", -1).limit(LOG_PAGE_SIZE)
+    docs = [d async for d in cursor]
+
+    view = ListLogView(
+        interaction.user.id, filter_mode, target_actor_id, 0, total_pages, docs
+    )
+    await interaction.response.send_message(
+        embed=view._build_embed(docs, 0, total, total_pages), view=view
+    )
 
 
 @bot.tree.command(name="listcreate", description="Create a new player list")
@@ -1054,16 +1464,22 @@ async def list_create(interaction: discord.Interaction, name: str):
         )
         return
 
-    await lists_col.insert_one(
-        {
-            "_id": clean,
-            "name": clean,
-            "key": key,
-            "mode": "normal",
-            "players": [],
-            "invite_data": {},
-            "vouch_data": {},
-        }
+    new_doc = {
+        "_id": clean,
+        "name": clean,
+        "key": key,
+        "mode": "normal",
+        "players": [],
+        "invite_data": {},
+        "vouch_data": {},
+    }
+    await lists_col.insert_one(new_doc)
+    await record_list_audit(
+        interaction.user.id,
+        "create",
+        clean,
+        f"Created list **{clean}**.",
+        {"_id": clean},
     )
     invalidate_list_cache()
     await interaction.response.send_message(f"Created list **{clean}**.")
@@ -1104,6 +1520,7 @@ async def list_rename(interaction: discord.Interaction, list_name: str, new_name
         )
         return
 
+    old_doc_copy = dict(doc)
     await lists_col.insert_one(
         {
             "_id": clean_new,
@@ -1116,6 +1533,13 @@ async def list_rename(interaction: discord.Interaction, list_name: str, new_name
         }
     )
     await lists_col.delete_one({"_id": doc["_id"]})
+    await record_list_audit(
+        interaction.user.id,
+        "rename",
+        clean_new,
+        f"Renamed list **{old_label}** to **{clean_new}**.",
+        {"old_doc": old_doc_copy, "new_id": clean_new},
+    )
     invalidate_list_cache()
     await interaction.response.send_message(
         f"Renamed list **{old_label}** to **{clean_new}**."
@@ -1136,7 +1560,7 @@ async def list_delete(interaction: discord.Interaction, list_name: str):
         await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
         return
 
-    doc = await find_list_doc(list_name, {"_id": 1, "name": 1})
+    doc = await find_list_doc(list_name)
     if not doc:
         await interaction.response.send_message(
             f"List **{normalize_list_name(list_name)}** not found.", ephemeral=True
@@ -1144,7 +1568,15 @@ async def list_delete(interaction: discord.Interaction, list_name: str):
         return
 
     label = display_list_name(doc)
+    snapshot = dict(doc)
     await lists_col.delete_one({"_id": doc["_id"]})
+    await record_list_audit(
+        interaction.user.id,
+        "delete",
+        label,
+        f"Deleted list **{label}**.",
+        snapshot,
+    )
     invalidate_list_cache()
     await interaction.response.send_message(f"Deleted list **{label}**.")
 
@@ -1182,6 +1614,7 @@ async def list_mode(
         return
 
     label = display_list_name(doc)
+    old_mode = doc.get("mode", "normal")
     invite_data = normalize_invite_map(doc)
     vouch_data = normalize_vouch_map(doc)
     await lists_col.update_one(
@@ -1193,6 +1626,13 @@ async def list_mode(
                 "vouch_data": vouch_data,
             }
         },
+    )
+    await record_list_audit(
+        interaction.user.id,
+        "mode",
+        label,
+        f"Changed **{label}** mode from `{old_mode}` to `{mode.value}`.",
+        {"_id": doc["_id"], "old_mode": old_mode},
     )
     await interaction.response.send_message(
         f"Set **{label}** mode to **{mode.value}**."
@@ -1271,6 +1711,13 @@ async def list_inv(
         return
 
     label = display_list_name(doc)
+    prev_snapshot = {
+        "_id": doc["_id"],
+        "players": list(doc.get("players", [])),
+        "invite_data": normalize_invite_map(doc),
+        "vouch_data": normalize_vouch_map(doc),
+    }
+
     invite_data = normalize_invite_map(doc)
     uid_key = str(uid)
     entry = invite_data.get(
@@ -1306,6 +1753,7 @@ async def list_inv(
                 f"Added **+{qty}** invite(s) to <@{uid}> in **{label}** "
                 f"(now **{entry['invites']}** invites, rank: **{entry['rank']}**)."
             )
+            summary = f"Added +{qty} invite(s) to <@{uid}> in **{label}**."
         else:
             entry["invites"] = max(0, int(entry["invites"]) - qty)
             await lists_col.update_one(
@@ -1316,6 +1764,7 @@ async def list_inv(
                 f"Subtracted **-{qty}** invite(s) from <@{uid}> in **{label}** "
                 f"(now **{entry['invites']}** invites, rank: **{entry['rank']}**)."
             )
+            summary = f"Subtracted -{qty} invite(s) from <@{uid}> in **{label}**."
     else:
         if rank is None:
             await interaction.response.send_message(
@@ -1335,12 +1784,14 @@ async def list_inv(
             f"Set <@{uid}>'s rank in **{label}** to **{rank.value}** "
             f"(**{entry['invites']}** invites)."
         )
+        summary = f"Set <@{uid}> rank to {rank.value} in **{label}**."
 
     if vouch_rank is not None:
         msg += f"\nVouch rank: **{vouch_rank.value}**"
     if details is not None and details.strip():
         msg += f"\nDetails saved: `{details.strip()}`"
 
+    await record_list_audit(interaction.user.id, "invite_edit", label, summary, prev_snapshot)
     await interaction.response.send_message(
         msg, allowed_mentions=discord.AllowedMentions.none()
     )
@@ -1798,6 +2249,13 @@ async def list_vouch(
         return
 
     label = display_list_name(doc)
+    prev_snapshot = {
+        "_id": doc["_id"],
+        "players": list(doc.get("players", [])),
+        "invite_data": normalize_invite_map(doc),
+        "vouch_data": normalize_vouch_map(doc),
+    }
+
     vouch_data = normalize_vouch_map(doc)
     uid_key = str(uid)
     entry = vouch_data.get(uid_key, {"vouches": 0, "vouch_rank": "Normal", "details": ""})
@@ -1832,6 +2290,7 @@ async def list_vouch(
                 f"Added **+{qty}** vouch(es) to <@{uid}> in **{label}** "
                 f"(now **{entry['vouches']}** vouches, rank: **{entry['vouch_rank']}**, status: **{status}**)."
             )
+            summary = f"Added +{qty} vouch(es) to <@{uid}> in **{label}**."
         else:
             entry["vouches"] = max(0, int(entry["vouches"]) - qty)
             await lists_col.update_one(
@@ -1843,6 +2302,7 @@ async def list_vouch(
                 f"Subtracted **-{qty}** vouch(es) from <@{uid}> in **{label}** "
                 f"(now **{entry['vouches']}** vouches, rank: **{entry['vouch_rank']}**, status: **{status}**)."
             )
+            summary = f"Subtracted -{qty} vouch(es) from <@{uid}> in **{label}**."
     else:
         if vouch_rank is None:
             await interaction.response.send_message(
@@ -1859,10 +2319,12 @@ async def list_vouch(
             f"Set <@{uid}>'s vouch rank in **{label}** to **{vouch_rank.value}** "
             f"(**{entry['vouches']}** vouches, status: **{status}**)."
         )
+        summary = f"Set <@{uid}> vouch rank to {vouch_rank.value} in **{label}**."
 
     if details is not None and details.strip():
         msg += f"\nDetails saved: `{details.strip()}`"
 
+    await record_list_audit(interaction.user.id, "vouch_edit", label, summary, prev_snapshot)
     await interaction.response.send_message(
         msg, allowed_mentions=discord.AllowedMentions.none()
     )
@@ -2155,6 +2617,13 @@ async def list_add(interaction: discord.Interaction, player_id: str, list_name: 
         )
         return
 
+    prev_snapshot = {
+        "_id": doc["_id"],
+        "players": list(doc.get("players", [])),
+        "invite_data": normalize_invite_map(doc),
+        "vouch_data": normalize_vouch_map(doc),
+    }
+
     await lists_col.update_one(
         {"_id": doc["_id"]},
         {
@@ -2170,6 +2639,13 @@ async def list_add(interaction: discord.Interaction, player_id: str, list_name: 
                 ),
             },
         },
+    )
+    await record_list_audit(
+        interaction.user.id,
+        "add_player",
+        label,
+        f"Added <@{uid}> to **{label}**.",
+        prev_snapshot,
     )
     uname = await resolve_username(uid)
     await interaction.response.send_message(
@@ -2265,12 +2741,26 @@ async def list_sub(interaction: discord.Interaction, list_name: str, player_id: 
         )
         return
 
+    prev_snapshot = {
+        "_id": doc["_id"],
+        "players": list(doc.get("players", [])),
+        "invite_data": normalize_invite_map(doc),
+        "vouch_data": normalize_vouch_map(doc),
+    }
+
     await lists_col.update_one(
         {"_id": doc["_id"]},
         {
             "$pull": {"players": uid},
             "$unset": {f"invite_data.{uid}": "", f"vouch_data.{uid}": ""},
         },
+    )
+    await record_list_audit(
+        interaction.user.id,
+        "remove_player",
+        label,
+        f"Removed <@{uid}> from **{label}**.",
+        prev_snapshot,
     )
     uname = await resolve_username(uid)
     await interaction.response.send_message(
@@ -2326,12 +2816,26 @@ async def list_sub_easy(interaction: discord.Interaction, list_name: str, person
         )
         return
 
+    prev_snapshot = {
+        "_id": doc["_id"],
+        "players": list(doc.get("players", [])),
+        "invite_data": normalize_invite_map(doc),
+        "vouch_data": normalize_vouch_map(doc),
+    }
+
     await lists_col.update_one(
         {"_id": doc["_id"]},
         {
             "$pull": {"players": uid},
             "$unset": {f"invite_data.{uid}": "", f"vouch_data.{uid}": ""},
         },
+    )
+    await record_list_audit(
+        interaction.user.id,
+        "remove_player",
+        label,
+        f"Removed `{uid}` from **{label}**.",
+        prev_snapshot,
     )
     await interaction.response.send_message(
         f"Removed `{uid}` (<@{uid}>) from **{label}**.",
@@ -2389,459 +2893,4 @@ async def list_all(
                 seen.add(uid_int)
                 unique_ids.append(uid_int)
 
-    if not unique_ids:
-        await interaction.followup.send("No players found across any lists.")
-        return
-
-    usernames = await resolve_usernames_bulk(unique_ids)
-    lines = [f"<@{uid}> @{usernames.get(uid, uid)}" for uid in unique_ids]
-    await send_followup_lines(interaction, lines, ping=should_ping)
-
-
-@bot.tree.command(name="list", description="Show everyone in a list with pings and usernames")
-@app_commands.describe(
-    list_name="Choose a list",
-    show="Display mode",
-    ping="Whether to ping the people in the list",
-)
-@app_commands.autocomplete(list_name=list_name_autocomplete)
-@app_commands.choices(
-    show=[
-        app_commands.Choice(name="people", value="people"),
-    ],
-    ping=[
-        app_commands.Choice(name="yes", value="yes"),
-        app_commands.Choice(name="no", value="no"),
-    ],
-)
-async def list_show(
-    interaction: discord.Interaction,
-    list_name: str,
-    show: app_commands.Choice[str],
-    ping: Optional[app_commands.Choice[str]] = None,
-):
-    if lists_col is None:
-        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
-        return
-
-    should_ping = True if ping is None else (ping.value == "yes")
-    await interaction.response.defer()
-
-    doc = await find_list_doc(list_name)
-    if not doc:
-        await interaction.followup.send(
-            f"List **{normalize_list_name(list_name)}** not found."
-        )
-        return
-
-    players: list[int] = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
-    if not players:
-        await interaction.followup.send(f"List **{display_list_name(doc)}** is empty.")
-        return
-
-    usernames = await resolve_usernames_bulk(players)
-    lines = [f"<@{uid}> @{usernames.get(uid, uid)}" for uid in players]
-    await send_followup_lines(interaction, lines, ping=should_ping)
-
-
-@bot.tree.command(name="listpick", description="Pick a random quantity of unique people from a list or all")
-@app_commands.describe(
-    list_name="Choose a list or 'all'",
-    quantity="How many people to pick",
-    ping="Whether to ping the picked people",
-)
-@app_commands.autocomplete(list_name=list_pick_autocomplete)
-@app_commands.choices(
-    ping=[
-        app_commands.Choice(name="yes", value="yes"),
-        app_commands.Choice(name="no", value="no"),
-    ]
-)
-async def list_pick(
-    interaction: discord.Interaction,
-    list_name: str,
-    quantity: app_commands.Range[int, 1, 100],
-    ping: Optional[app_commands.Choice[str]] = None,
-):
-    if lists_col is None:
-        await interaction.response.send_message("MongoDB is not configured.", ephemeral=True)
-        return
-
-    should_ping = True if ping is None else (ping.value == "yes")
-    await interaction.response.defer()
-
-    if normalize_list_key(list_name) == "all":
-        docs = [doc async for doc in lists_col.find({})]
-        pool: list[int] = []
-        seen: set[int] = set()
-        for doc in docs:
-            for uid in doc.get("players", []):
-                uid_int = int(uid)
-                if uid_int not in seen:
-                    seen.add(uid_int)
-                    pool.append(uid_int)
-        source_label = "all lists (deduplicated)"
-    else:
-        doc = await find_list_doc(list_name)
-        if not doc:
-            await interaction.followup.send(
-                f"List **{normalize_list_name(list_name)}** not found."
-            )
-            return
-        pool = list(dict.fromkeys(int(x) for x in doc.get("players", [])))
-        source_label = display_list_name(doc)
-
-    if not pool:
-        await interaction.followup.send(f"No players in **{source_label}**.")
-        return
-
-    pick_count = min(int(quantity), len(pool))
-    picked = random.sample(pool, k=pick_count)
-    usernames = await resolve_usernames_bulk(picked)
-
-    header = f"Picked **{pick_count}** from **{source_label}**"
-    if int(quantity) > len(pool):
-        header += f" (capped at pool size {len(pool)})"
-    header += ":"
-
-    lines = [header] + [
-        f"{i + 1}. <@{uid}> @{usernames.get(uid, uid)}" for i, uid in enumerate(picked)
-    ]
-    await send_followup_lines(interaction, lines, ping=should_ping)
-
-
-@bot.tree.command(name="pa", description="Count @(...) entries in pasted text")
-@app_commands.describe(
-    mode="all counts every @(...) entry; no_extras ignores duplicates",
-    text="Paste message text containing @(...) entries",
-)
-@app_commands.choices(
-    mode=[
-        app_commands.Choice(name="all", value="all"),
-        app_commands.Choice(name="no_extras", value="no_extras"),
-    ]
-)
-async def slash_pa(
-    interaction: discord.Interaction,
-    mode: app_commands.Choice[str],
-    text: str,
-):
-    total, used_mode = count_people_mode(text, mode.value)
-    label = "person" if total == 1 else "people"
-    mode_label = "all" if used_mode == "all" else "don't count extras"
-    await interaction.response.send_message(
-        f"{total} {label} ({mode_label}).", ephemeral=True
-    )
-
-
-@bot.tree.command(name="font", description="Convert text into a styled font or PNG")
-@app_commands.describe(
-    style="Font style (bold, italic, script, mono, wide, comic)",
-    text="Text to convert",
-)
-@app_commands.choices(
-    style=[
-        app_commands.Choice(name="bold", value="bold"),
-        app_commands.Choice(name="italic", value="italic"),
-        app_commands.Choice(name="bolditalic", value="bolditalic"),
-        app_commands.Choice(name="script", value="script"),
-        app_commands.Choice(name="mono", value="mono"),
-        app_commands.Choice(name="wide", value="wide"),
-        app_commands.Choice(name="comic", value="comic"),
-    ]
-)
-async def slash_font(interaction: discord.Interaction, style: str, text: str):
-    kind, payload = await _convert_font_payload(style, text.strip())
-    if kind == "image":
-        await interaction.response.send_message(file=discord.File(payload, filename="font.png"))
-        return
-    if kind == "text":
-        await interaction.response.send_message(
-            payload, allowed_mentions=discord.AllowedMentions.none()
-        )
-        return
-    available = ", ".join(sorted(UNICODE_FONTS.keys()))
-    await interaction.response.send_message(
-        f"Unknown font `{style}`. Try: {available}.", ephemeral=True
-    )
-
-
-@bot.tree.command(name="ft", description="Build a feedback template from pasted @username or <@ID> lines")
-@app_commands.describe(text="Lines starting with @username or <@ID>")
-async def slash_ft(interaction: discord.Interaction, text: str):
-    template, unresolved = build_feedback_template(text, bot.guilds)
-    if not template:
-        await interaction.response.send_message(
-            "No lines starting with `@` or `<@ID>` were found.", ephemeral=True
-        )
-        return
-
-    msg = f"```\n{template}\n```"
-    if unresolved:
-        msg += f"\nNot found as IDs (won't auto-ping): {', '.join(unresolved)}"
-    await interaction.response.send_message(msg, allowed_mentions=discord.AllowedMentions.none())
-
-
-@bot.tree.command(name="math", description="Evaluate a math expression using PEMDAS")
-@app_commands.describe(expression="Example: 1+1")
-async def slash_math(interaction: discord.Interaction, expression: str):
-    try:
-        normalized, result = evaluate_pemdas(expression)
-    except ZeroDivisionError:
-        await interaction.response.send_message("Cannot divide by zero.", ephemeral=True)
-        return
-    except Exception as exc:
-        await interaction.response.send_message(
-            f"Invalid math expression: {exc}", ephemeral=True
-        )
-        return
-
-    await interaction.response.send_message(
-        f"`{expression}` = **{result}**\n-# PEMDAS: `{normalized}`",
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
-
-
-@bot.tree.command(name="helptemplate", description="Show available commands (User App friendly)")
-@app_commands.describe(command_name="Optional specific command to inspect")
-@app_commands.autocomplete(command_name=help_command_autocomplete)
-async def slash_help_template(
-    interaction: discord.Interaction, command_name: Optional[str] = None
-):
-    single, lines = await build_help_response(interaction.user, interaction.guild, command_name)
-    if single is not None:
-        await interaction.response.send_message(single, ephemeral=True)
-        return
-
-    output = "\n\n".join(lines)
-    if len(output) <= 1900:
-        await interaction.response.send_message(output, ephemeral=True)
-        return
-
-    await interaction.response.defer(ephemeral=True)
-    chunk = ""
-    for block in lines:
-        candidate = f"{chunk}\n\n{block}".strip()
-        if len(candidate) > 1900:
-            await interaction.followup.send(chunk, ephemeral=True)
-            chunk = block
-        else:
-            chunk = candidate
-    if chunk:
-        await interaction.followup.send(chunk, ephemeral=True)
-
-
-@bot.command(name="ft")
-async def feedback_template(ctx: commands.Context):
-    if not ctx.message.reference:
-        await ctx.reply(
-            "Reply to a message with `@username` on each line using `!ft`.",
-            delete_after=8,
-        )
-        return
-
-    replied_msg = await ctx.channel.fetch_message(ctx.message.reference.message_id)
-    template, unresolved = build_feedback_template(replied_msg.content, bot.guilds)
-
-    if not template:
-        await ctx.reply(
-            "No lines starting with `@` were found in that message.", delete_after=8
-        )
-        return
-
-    msg = f"```\n{template}\n```"
-    if unresolved:
-        msg += f"\nNot found as IDs (won't auto-ping): {', '.join(unresolved)}"
-    await ctx.reply(msg)
-
-
-@bot.command(name="pa")
-async def people_amount(ctx: commands.Context, mode: str = "all"):
-    if not ctx.message.reference:
-        await ctx.reply(
-            "Reply to a list message with `!pa` (`!pa all` or `!pa no_extras`).",
-            delete_after=8,
-        )
-        return
-
-    replied_msg = await ctx.channel.fetch_message(ctx.message.reference.message_id)
-    total, used_mode = count_people_mode(replied_msg.content, mode)
-
-    if total == 0:
-        await ctx.reply("No `@(...)` entries found in that message.", delete_after=8)
-        return
-
-    label = "person" if total == 1 else "people"
-    mode_label = "all" if used_mode == "all" else "don't count extras"
-    await ctx.reply(f"{total} {label} in that list ({mode_label}).")
-
-
-@bot.command(name="font")
-async def change_font(ctx: commands.Context, *, style: str):
-    if not ctx.message.reference:
-        await ctx.reply(
-            "Reply to a message with `!font <style>` (e.g. `!font bold`, `!font script`, `!font comic sans ms`).",
-            delete_after=10,
-        )
-        return
-
-    replied_msg = await ctx.channel.fetch_message(ctx.message.reference.message_id)
-    text = replied_msg.content.strip()
-    if not text:
-        await ctx.reply("That message has no text to convert.", delete_after=8)
-        return
-
-    kind, payload = await _convert_font_payload(style, text)
-    if kind == "image":
-        await ctx.reply(file=discord.File(payload, filename="font.png"))
-        return
-    if kind == "text":
-        await ctx.reply(payload, allowed_mentions=discord.AllowedMentions.none())
-        return
-
-    available = ", ".join(sorted(UNICODE_FONTS.keys()))
-    await ctx.reply(
-        f"Unknown font `{style}`. Try: {available} (or add a `.ttf` file to `fonts/` for real image rendering).",
-        delete_after=10,
-    )
-
-
-@bot.command(name="math")
-async def prefix_math(ctx: commands.Context, *, expression: str = ""):
-    try:
-        normalized, result = evaluate_pemdas(expression)
-    except ZeroDivisionError:
-        await ctx.reply("Cannot divide by zero.", delete_after=8)
-        return
-    except Exception as exc:
-        await ctx.reply(f"Invalid math expression: {exc}", delete_after=8)
-        return
-
-    await ctx.reply(
-        f"`{expression}` = **{result}**\n-# PEMDAS: `{normalized}`",
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
-
-
-@bot.command(name="helptemplate")
-async def help_template(ctx: commands.Context, command_name: str | None = None):
-    single, lines = await build_help_response(ctx.author, ctx.guild, command_name)
-    if single is not None:
-        await ctx.reply(single, delete_after=8 if single.startswith("Unknown") else None)
-        return
-
-    output = "\n\n".join(lines)
-    if len(output) <= 1900:
-        await ctx.reply(output)
-        return
-
-    chunk = ""
-    for block in lines:
-        candidate = f"{chunk}\n\n{block}".strip()
-        if len(candidate) > 1900:
-            await ctx.reply(chunk)
-            chunk = block
-        else:
-            chunk = candidate
-    if chunk:
-        await ctx.reply(chunk)
-
-
-@bot.tree.context_menu(name="Format Feedback")
-async def format_context_menu(
-    interaction: discord.Interaction, message: discord.Message
-):
-    template, unresolved = build_feedback_template(message.content, bot.guilds)
-    if not template:
-        await interaction.response.send_message(
-            "No lines starting with `@` were found in that message.", ephemeral=True
-        )
-        return
-
-    msg = f"```\n{template}\n```"
-    if unresolved:
-        msg += f"\nNot found as IDs (won't auto-ping): {', '.join(unresolved)}"
-    await interaction.response.send_message(msg, ephemeral=True)
-
-
-@bot.tree.context_menu(name="PA - All")
-async def pa_all_context_menu(
-    interaction: discord.Interaction, message: discord.Message
-):
-    total, _ = count_people_mode(message.content, "all")
-    label = "person" if total == 1 else "people"
-    await interaction.response.send_message(
-        f"{total} {label} (all).", ephemeral=True
-    )
-
-
-@bot.tree.context_menu(name="PA - No Extras")
-async def pa_no_extras_context_menu(
-    interaction: discord.Interaction, message: discord.Message
-):
-    total, _ = count_people_mode(message.content, "no_extras")
-    label = "person" if total == 1 else "people"
-    await interaction.response.send_message(
-        f"{total} {label} (don't count extras).", ephemeral=True
-    )
-
-
-async def start_health_server():
-    global _HEALTH_STARTED
-    if _HEALTH_STARTED:
-        return
-    _HEALTH_STARTED = True
-
-    app = web.Application()
-
-    async def health(_request: web.Request) -> web.Response:
-        return web.Response(text="OK")
-
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-    port = int(os.getenv("PORT", "10000"))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-
-
-async def main():
-    token = os.getenv("DISCORD_TOKEN")
-    if not token:
-        raise RuntimeError("Missing DISCORD_TOKEN environment variable.")
-
-    await start_health_server()
-
-    backoff = 120
-    while True:
-        try:
-            print("Attempting Discord login...", flush=True)
-            async with bot:
-                await bot.start(token)
-            break
-        except discord.RateLimited as exc:
-            wait_s = max(float(getattr(exc, "retry_after", backoff)), 60.0) + random.uniform(5, 20)
-            print(f"Discord RateLimited. Sleeping {wait_s:.1f}s...", flush=True)
-            await asyncio.sleep(wait_s)
-            backoff = min(backoff * 2, 1800)
-        except discord.HTTPException as exc:
-            retry_after = getattr(exc, "response", None)
-            hdr = retry_after.headers.get("Retry-After") if retry_after else None
-            print(f"Discord HTTPException status={exc.status} retry_after={hdr}: {exc}", flush=True)
-            if exc.status == 429:
-                wait_s = float(hdr) + random.uniform(5, 20) if hdr else backoff
-                wait_s = max(wait_s, 60.0)
-                print(f"Rate limited (429). Sleeping {wait_s:.1f}s...", flush=True)
-                await asyncio.sleep(wait_s)
-                backoff = min(backoff * 2, 1800)
-            else:
-                await asyncio.sleep(30)
-        except Exception as exc:
-            print(f"Unexpected login error: {type(exc).__name__}: {exc}", flush=True)
-            await asyncio.sleep(45)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    if
