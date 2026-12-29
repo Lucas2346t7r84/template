@@ -239,8 +239,8 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "desc": "Anyone can use: copy-pasteable summary grouped by rank.",
     },
     "invitesummary": {
-        "usage": "`/invitesummary <list_name>`",
-        "desc": "Anyone can use: shows invites, rank, and pay per line.",
+        "usage": "`/invitesummary <list_name> <i|p|r|i+p|i+r|p+r|all>`",
+        "desc": "Anyone can use: shows invites, pay, and/or rank per line.",
     },
     "invitereset": {
         "usage": "`/invitereset <list_name|all> [person]`",
@@ -1577,10 +1577,44 @@ async def list_summary(interaction: discord.Interaction, list_name: str):
     await send_followup_lines(interaction, lines or ["No entries."], ping=False)
 
 
-@bot.tree.command(name="invitesummary", description="Show each user's invites, rank, and pay")
+@bot.tree.command(name="invitesummary", description="Show each user's invites, pay, and/or rank")
 @app_commands.autocomplete(list_name=list_name_autocomplete)
-async def invite_summary(interaction: discord.Interaction, list_name: str):
-    await list_summary.callback(interaction, list_name)
+@app_commands.choices(
+    show=[
+        app_commands.Choice(name="i (invites only)", value="i"),
+        app_commands.Choice(name="p (pay only)", value="p"),
+        app_commands.Choice(name="r (rank only)", value="r"),
+        app_commands.Choice(name="i+p (invites + pay)", value="i+p"),
+        app_commands.Choice(name="i+r (invites + rank)", value="i+r"),
+        app_commands.Choice(name="p+r (pay + rank)", value="p+r"),
+        app_commands.Choice(name="all (invites + pay + rank)", value="all"),
+    ]
+)
+async def invite_summary(interaction: discord.Interaction, list_name: str, show: app_commands.Choice[str]):
+    doc = await find_list_doc(list_name)
+    if not doc:
+        await interaction.response.send_message("List not found.", ephemeral=True)
+        return
+    imap = normalize_invite_map(doc)
+    mode = show.value
+    show_i = mode in ("i", "i+p", "i+r", "all")
+    show_p = mode in ("p", "i+p", "p+r", "all")
+    show_r = mode in ("r", "i+r", "p+r", "all")
+    lines: list[str] = []
+    for uid_key, e in sorted(imap.items(), key=lambda x: int(x[0])):
+        inv = int(e.get("invites", 0))
+        rank = e.get("rank", "Safe")
+        pay = calculate_invite_pay_m(inv)
+        parts = [f"<@{uid_key}>"]
+        if show_i:
+            parts.append(f"[{inv} Invites]")
+        if show_r:
+            parts.append(f"[{rank}]")
+        if show_p:
+            parts.append(f"- {pay}M")
+        lines.append(" ".join(parts))
+    await interaction.response.defer()
+    await send_followup_lines(interaction, lines or ["No entries."], ping=False)
 
 
 @bot.tree.command(name="invitesum", description="Show total invites or pay for a list")
