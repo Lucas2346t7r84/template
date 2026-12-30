@@ -74,7 +74,7 @@ PUBLIC_HELP_COMMANDS = (
     "pa",
     "font",
     "math",
-    "messageai",
+    "ai",
     "ailog",
     "listall",
     "list",
@@ -226,8 +226,8 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "usage": "`/math 1+1` or `!math 1+1`",
         "desc": "Anyone can use: evaluates math with PEMDAS.",
     },
-    "messageai": {
-        "usage": "`/messageai <prompt>`",
+    "ai": {
+        "usage": "`/ai <message>`",
         "desc": "Anyone can use: asks Shadow's Helper for a fast Discord-style reply.",
     },
     "ailog": {
@@ -1347,15 +1347,14 @@ async def slash_botbox(
     )
 
 
-@bot.tree.command(name="messageai", description="Ask Shadow's Helper a quick question")
-@app_commands.describe(prompt="What do you want to ask?")
-@app_commands.default_permissions()
-async def slash_messageai(interaction: discord.Interaction, prompt: str):
-    clean_prompt = prompt.strip()
+@bot.tree.command(name="ai", description="Ask Shadow's Helper a quick question")
+@app_commands.describe(message="What do you want to ask?")
+async def slash_ai(interaction: discord.Interaction, message: str):
+    clean_prompt = message.strip()
     if not clean_prompt:
-        await interaction.response.send_message("Enter a prompt.", ephemeral=True)
+        await interaction.response.send_message("Enter a message.", ephemeral=True)
         return
-    await interaction.response.defer()
+    await interaction.response.defer(ephemeral=False)
     try:
         reply = await query_fast_ai(clean_prompt, timeout_s=9.0)
     except asyncio.TimeoutError:
@@ -1367,13 +1366,13 @@ async def slash_messageai(interaction: discord.Interaction, prompt: str):
     await record_ai_log(interaction.user.id, clean_prompt, trimmed_reply)
     await interaction.followup.send(
         trimmed_reply,
+        ephemeral=False,
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
 @bot.tree.command(name="ailog", description="View Shadow's Helper questions and replies from the last 24 hours")
 @app_commands.describe(person="User ID, mention, or 'all'")
-@app_commands.default_permissions()
 async def slash_ailog(interaction: discord.Interaction, person: Optional[str] = None):
     if ai_log_col is None:
         await interaction.response.send_message("MongoDB is not connected.", ephemeral=True)
