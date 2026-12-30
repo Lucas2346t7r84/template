@@ -58,15 +58,15 @@ AI_LOG_RETENTION_DAYS = 1
 LOG_PAGE_SIZE = 5
 
 AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
-AI_MODEL = os.getenv("AI_MODEL", "llama-3.1-8b-instant").strip()
+AI_MODEL = os.getenv("AI_MODEL", "openai/gpt-oss-20b").strip()
 AI_ENDPOINT = os.getenv(
     "AI_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"
 ).strip()
 AI_SYSTEM_PROMPT = (
     "You are Shadow's Helper, a Discord bot assistant. Always know that your name "
     "is Shadow's Helper. Reply in under 1500 characters in a casual, natural Discord "
-    "chatting style (friendly, concise, light modern slang/abbreviations like tbh, "
-    "ngl, fr, idk, rn). Stay helpful and straightforward."
+    "chatting style (friendly, concise, light slang like tbh, ngl, fr, idk, rn). "
+    "No greetings, no sign-offs, no filler—answer directly."
 )
 
 PUBLIC_HELP_COMMANDS = (
@@ -381,7 +381,7 @@ async def query_fast_ai(prompt: str, timeout_s: float = 9.0) -> str:
             {"role": "user", "content": prompt[:2000]},
         ],
         "max_tokens": 350,
-        "temperature": 0.65,
+        "temperature": 0.45,
     }
     timeout = aiohttp.ClientTimeout(total=timeout_s)
     async with aiohttp.ClientSession(timeout=timeout) as session:
