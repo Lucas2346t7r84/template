@@ -75,6 +75,7 @@ PUBLIC_HELP_COMMANDS = (
     "helptemplate",
     "slap",
     "kill",
+    "botbox",
 )
 
 VALID_RANKS = ("Promoted", "Safe", "Striked", "Demoted")
@@ -86,6 +87,20 @@ VOUCH_QUOTAS: dict[str, int] = {
     "Elite": 2,
     "Onyx": 2,
     "Vanguard": 2,
+}
+
+EMBED_COLOR_CHOICES: dict[str, discord.Color] = {
+    "blurple": discord.Color.blurple(),
+    "red": discord.Color.red(),
+    "green": discord.Color.green(),
+    "yellow": discord.Color.gold(),
+    "orange": discord.Color.orange(),
+    "purple": discord.Color.purple(),
+    "pink": discord.Color.fuchsia(),
+    "cyan": discord.Color.teal(),
+    "blue": discord.Color.blue(),
+    "white": discord.Color.from_rgb(242, 243, 245),
+    "dark": discord.Color.from_rgb(43, 45, 49),
 }
 
 SLAP_LINES = (
@@ -305,6 +320,10 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     "kill": {
         "usage": "`/kill <player>`",
         "desc": "Anyone can use: OwO-style kill embed.",
+    },
+    "botbox": {
+        "usage": "`/botbox <message> <color>`",
+        "desc": "Anyone can use: puts a message in a Discord embed box with a colored left border.",
     },
 }
 
@@ -1144,6 +1163,43 @@ async def slash_slap(interaction: discord.Interaction, player: str):
 @bot.tree.command(name="kill", description="Take out a player (OwO style)")
 async def slash_kill(interaction: discord.Interaction, player: str):
     await _send_owo_action(interaction, player, KILL_LINES, KILL_MEDIA)
+
+
+@bot.tree.command(
+    name="botbox",
+    description="Put a message in a Discord embed box with a colored left bar",
+)
+@app_commands.describe(
+    message="Text to put inside the embed box",
+    color="Color of the left border line",
+)
+@app_commands.choices(
+    color=[
+        app_commands.Choice(name=name.capitalize(), value=name)
+        for name in EMBED_COLOR_CHOICES
+    ]
+)
+async def slash_botbox(
+    interaction: discord.Interaction,
+    message: str,
+    color: app_commands.Choice[str],
+):
+    clean_text = message.strip()
+    if not clean_text:
+        await interaction.response.send_message("Enter a message.", ephemeral=True)
+        return
+    embed = discord.Embed(
+        description=clean_text[:4096],
+        color=EMBED_COLOR_CHOICES.get(color.value, discord.Color.blurple()),
+    )
+    embed.set_author(
+        name=interaction.user.display_name,
+        icon_url=interaction.user.display_avatar.url,
+    )
+    await interaction.response.send_message(
+        embed=embed,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 
 @bot.tree.command(name="listcreate", description="Create a new player list")
