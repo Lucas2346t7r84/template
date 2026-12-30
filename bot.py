@@ -54,6 +54,7 @@ ALLOWED_MODIFY_ROLE_ID = 1584370629547917403
 LIMITED_STAFF_ROLE_ID = 1585660941112967200
 
 AUDIT_RETENTION_DAYS = 7
+AI_LOG_RETENTION_DAYS = 1
 LOG_PAGE_SIZE = 5
 
 AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
@@ -74,6 +75,7 @@ PUBLIC_HELP_COMMANDS = (
     "font",
     "math",
     "messageai",
+    "ailog",
     "listall",
     "list",
     "listpick",
@@ -143,6 +145,7 @@ lists_col = None
 invite_archive_col = None
 vouch_archive_col = None
 audit_log_col = None
+ai_log_col = None
 counters_col = None
 
 _LIST_CACHE_NAMES: list[str] = []
@@ -162,12 +165,12 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _is_expired(created_at: Optional[datetime]) -> bool:
+def _is_expired(created_at: Optional[datetime], retention_days: int = AUDIT_RETENTION_DAYS) -> bool:
     if not isinstance(created_at, datetime):
         return True
     if created_at.tzinfo is None:
         created_at = created_at.replace(tzinfo=timezone.utc)
-    return (_utc_now() - created_at) > timedelta(days=AUDIT_RETENTION_DAYS)
+    return (_utc_now() - created_at) > timedelta(days=retention_days)
 
 
 def _make_unicode_map(
@@ -226,6 +229,10 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
     "messageai": {
         "usage": "`/messageai <prompt>`",
         "desc": "Anyone can use: asks Shadow's Helper for a fast Discord-style reply.",
+    },
+    "ailog": {
+        "usage": "`/ailog [person|all]`",
+        "desc": "Anyone can use: shows Shadow's Helper questions and replies from the last 24 hours (older entries are deleted).",
     },
     "helptemplate": {
         "usage": "`!helptemplate [command]` or `/helptemplate [command]`",
@@ -384,6 +391,30 @@ async def query_fast_ai(prompt: str, timeout_s: float = 9.0) -> str:
                 return f"AI API error ({resp.status}): {text[:200]}"
             data = await resp.json()
             return data["choices"][0]["message"]["content"].strip()
+
+
+async def record_ai_log(user_id: int, question: str, response: str) -> None:
+    if ai_log_col is None:
+        return
+    now = _utc_now()
+    cutoff = now - timedelta(days=AI_LOG_RETENTION_DAYS)
+    await ai_log_col.delete_many({"created_at": {"$lt": cutoff}})
+    await ai_log_col.insert_one(
+        {
+            "user_id": int(user_id),
+            "question": question[:1000],
+            "response": response[:1500],
+            "created_at": now,
+            "expires_at": now + timedelta(days=AI_LOG_RETENTION_DAYS),
+        }
+    )
+
+
+async def purge_expired_ai_logs() -> None:
+    if ai_log_col is None:
+        return
+    cutoff = _utc_now() - timedelta(days=AI_LOG_RETENTION_DAYS)
+    await ai_log_col.delete_many({"created_at": {"$lt": cutoff}})
 
 
 def calculate_invite_pay_m(invites: int) -> int:
@@ -886,6 +917,96 @@ class ListLogView(discord.ui.View):
         return _callback
 
 
+class AiLogView(discord.ui.View):
+    def __init__(
+        self,
+        owner_id: int,
+        filter_mode: str,
+        target_user_id: Optional[int],
+        page: int,
+        total_pages: int,
+        page_docs: list[dict],
+    ):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.filter_mode = filter_mode
+        self.target_user_id = target_user_id
+        self.page = page
+        self.total_pages = max(1, total_pages)
+
+        prev_btn = discord.ui.Button(
+            label="Prev", style=discord.ButtonStyle.secondary, disabled=(page <= 0)
+        )
+        prev_btn.callback = self._on_prev
+        self.add_item(prev_btn)
+
+        next_btn = discord.ui.Button(
+            label="Next",
+            style=discord.ButtonStyle.secondary,
+            disabled=(page >= self.total_pages - 1),
+        )
+        next_btn.callback = self._on_next
+        self.add_item(next_btn)
+
+    async def _query_page(self, new_page: int):
+        await purge_expired_ai_logs()
+        cutoff = _utc_now() - timedelta(days=AI_LOG_RETENTION_DAYS)
+        query: dict = {"created_at": {"$gte": cutoff}}
+        if self.filter_mode == "person" and self.target_user_id is not None:
+            query["user_id"] = self.target_user_id
+        total = await ai_log_col.count_documents(query)
+        total_pages = max(1, (total + LOG_PAGE_SIZE - 1) // LOG_PAGE_SIZE)
+        clamped = max(0, min(new_page, total_pages - 1))
+        cursor = (
+            ai_log_col.find(query)
+            .sort("created_at", -1)
+            .skip(clamped * LOG_PAGE_SIZE)
+            .limit(LOG_PAGE_SIZE)
+        )
+        docs = [d async for d in cursor]
+        return docs, clamped, total, total_pages
+
+    def _build_embed(self, docs: list[dict], page: int, total: int, total_pages: int) -> discord.Embed:
+        scope = "all" if self.filter_mode == "all" else f"<@{self.target_user_id}>"
+        embed = discord.Embed(
+            title=f"Shadow's Helper Log ({scope})",
+            description=f"Page {page + 1}/{total_pages} • {total} log(s) (kept for {AI_LOG_RETENTION_DAYS} day)",
+            color=discord.Color.blurple(),
+        )
+        if not docs:
+            embed.add_field(name="Empty", value="No AI messages in the last 24 hours.", inline=False)
+            return embed
+        for doc in docs:
+            uid = doc.get("user_id", 0)
+            question = str(doc.get("question", "")).strip()
+            response = str(doc.get("response", "")).strip()
+            created = doc.get("created_at")
+            ts_str = created.strftime("%Y-%m-%d %H:%M UTC") if isinstance(created, datetime) else "unknown"
+            body = f"**Q:** {question[:400]}\n**A:** {response[:550]}"
+            embed.add_field(
+                name=f"<@{uid}> • {ts_str}",
+                value=body[:1024],
+                inline=False,
+            )
+        return embed
+
+    async def _on_prev(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the requester can turn pages.", ephemeral=True)
+            return
+        docs, clamped, total, total_pages = await self._query_page(self.page - 1)
+        new_view = AiLogView(self.owner_id, self.filter_mode, self.target_user_id, clamped, total_pages, docs)
+        await interaction.response.edit_message(embed=self._build_embed(docs, clamped, total, total_pages), view=new_view)
+
+    async def _on_next(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the requester can turn pages.", ephemeral=True)
+            return
+        docs, clamped, total, total_pages = await self._query_page(self.page + 1)
+        new_view = AiLogView(self.owner_id, self.filter_mode, self.target_user_id, clamped, total_pages, docs)
+        await interaction.response.edit_message(embed=self._build_embed(docs, clamped, total, total_pages), view=new_view)
+
+
 async def _get_cached_list_names() -> list[str]:
     global _LIST_CACHE_NAMES, _LIST_CACHE_TS
     if lists_col is None:
@@ -1093,6 +1214,7 @@ async def _idle_watchdog():
     await bot.wait_until_ready()
     while not bot.is_closed():
         await asyncio.sleep(240)
+        await purge_expired_ai_logs()
         latency_ms = round(bot.latency * 1000) if bot.latency == bot.latency else -1
         db_ok = False
         if lists_col is not None:
@@ -1120,7 +1242,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 @bot.event
 async def setup_hook():
-    global mongo_client, lists_col, invite_archive_col, vouch_archive_col, audit_log_col, counters_col
+    global mongo_client, lists_col, invite_archive_col, vouch_archive_col, audit_log_col, ai_log_col, counters_col
     uri = os.getenv("MANGODB_URI") or os.getenv("MONGODB_URI")
     if uri:
         db_name = os.getenv("MONGODB_DB", "discord_lists")
@@ -1130,6 +1252,7 @@ async def setup_hook():
         invite_archive_col = db["invite_archive"]
         vouch_archive_col = db["vouch_archive"]
         audit_log_col = db["list_audit_log"]
+        ai_log_col = db["ai_chat_log"]
         counters_col = db["counters"]
         await lists_col.create_index("key")
         await invite_archive_col.create_index("_id")
@@ -1137,8 +1260,12 @@ async def setup_hook():
         await audit_log_col.create_index("tx_num")
         await audit_log_col.create_index("actor_id")
         await audit_log_col.create_index("expires_at", expireAfterSeconds=0)
+        await ai_log_col.create_index("user_id")
+        await ai_log_col.create_index("created_at")
+        await ai_log_col.create_index("expires_at", expireAfterSeconds=0)
         print(f"Connected to MongoDB (db={db_name}).", flush=True)
         await _get_cached_list_names()
+        await purge_expired_ai_logs()
 
     for cmd in bot.tree.get_commands():
         if hasattr(cmd, "allowed_contexts"):
@@ -1222,17 +1349,55 @@ async def slash_botbox(
 
 @bot.tree.command(name="messageai", description="Ask Shadow's Helper a quick question")
 @app_commands.describe(prompt="What do you want to ask?")
+@app_commands.default_permissions()
 async def slash_messageai(interaction: discord.Interaction, prompt: str):
+    clean_prompt = prompt.strip()
+    if not clean_prompt:
+        await interaction.response.send_message("Enter a prompt.", ephemeral=True)
+        return
     await interaction.response.defer()
     try:
-        reply = await query_fast_ai(prompt, timeout_s=9.0)
+        reply = await query_fast_ai(clean_prompt, timeout_s=9.0)
     except asyncio.TimeoutError:
         reply = "AI took too long to respond (>9s). Try a shorter question."
     except Exception as exc:
         reply = f"AI error: {type(exc).__name__}"
 
+    trimmed_reply = reply[:1950]
+    await record_ai_log(interaction.user.id, clean_prompt, trimmed_reply)
     await interaction.followup.send(
-        reply[:1950],
+        trimmed_reply,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@bot.tree.command(name="ailog", description="View Shadow's Helper questions and replies from the last 24 hours")
+@app_commands.describe(person="User ID, mention, or 'all'")
+@app_commands.default_permissions()
+async def slash_ailog(interaction: discord.Interaction, person: Optional[str] = None):
+    if ai_log_col is None:
+        await interaction.response.send_message("MongoDB is not connected.", ephemeral=True)
+        return
+    await purge_expired_ai_logs()
+    filter_mode = "all"
+    target_id: Optional[int] = None
+    cutoff = _utc_now() - timedelta(days=AI_LOG_RETENTION_DAYS)
+    query: dict = {"created_at": {"$gte": cutoff}}
+    if person and person.strip().lower() != "all":
+        uid = parse_discord_id(person)
+        if uid is None:
+            await interaction.response.send_message("Enter a valid user ID, mention, or `all`.", ephemeral=True)
+            return
+        filter_mode = "person"
+        target_id = uid
+        query["user_id"] = uid
+    total = await ai_log_col.count_documents(query)
+    total_pages = max(1, (total + LOG_PAGE_SIZE - 1) // LOG_PAGE_SIZE)
+    docs = [d async for d in ai_log_col.find(query).sort("created_at", -1).limit(LOG_PAGE_SIZE)]
+    view = AiLogView(interaction.user.id, filter_mode, target_id, 0, total_pages, docs)
+    await interaction.response.send_message(
+        embed=view._build_embed(docs, 0, total, total_pages),
+        view=view,
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
