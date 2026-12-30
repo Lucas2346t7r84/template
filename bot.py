@@ -9,6 +9,7 @@ import random
 import re
 import traceback
 from typing import Optional
+import aiohttp
 from aiohttp import web
 import discord
 from discord import app_commands
@@ -55,11 +56,24 @@ LIMITED_STAFF_ROLE_ID = 1585660941112967200
 AUDIT_RETENTION_DAYS = 7
 LOG_PAGE_SIZE = 5
 
+AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
+AI_MODEL = os.getenv("AI_MODEL", "llama-3.1-8b-instant").strip()
+AI_ENDPOINT = os.getenv(
+    "AI_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"
+).strip()
+AI_SYSTEM_PROMPT = (
+    "You are Shadow's Helper, a Discord bot assistant. Always know that your name "
+    "is Shadow's Helper. Reply in under 1500 characters in a casual, natural Discord "
+    "chatting style (friendly, concise, light modern slang/abbreviations like tbh, "
+    "ngl, fr, idk, rn). Stay helpful and straightforward."
+)
+
 PUBLIC_HELP_COMMANDS = (
     "ft",
     "pa",
     "font",
     "math",
+    "ask",
     "listall",
     "list",
     "listpick",
@@ -209,6 +223,10 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "usage": "`/math 1+1` or `!math 1+1`",
         "desc": "Anyone can use: evaluates math with PEMDAS.",
     },
+    "ask": {
+        "usage": "`/ask <prompt>`",
+        "desc": "Anyone can use: asks Shadow's Helper for a fast Discord-style reply.",
+    },
     "helptemplate": {
         "usage": "`!helptemplate [command]` or `/helptemplate [command]`",
         "desc": "Shows available commands.",
@@ -340,6 +358,32 @@ _UNARY_OPS = {
     ast.UAdd: operator.pos,
     ast.USub: operator.neg,
 }
+
+
+async def query_fast_ai(prompt: str, timeout_s: float = 9.0) -> str:
+    if not AI_API_KEY:
+        return "Missing `AI_API_KEY` in `.env`."
+    headers = {
+        "Authorization": f"Bearer {AI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": AI_MODEL,
+        "messages": [
+            {"role": "system", "content": AI_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt[:2000]},
+        ],
+        "max_tokens": 350,
+        "temperature": 0.65,
+    }
+    timeout = aiohttp.ClientTimeout(total=timeout_s)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(AI_ENDPOINT, headers=headers, json=payload) as resp:
+            if resp.status != 200:
+                text = await resp.text()
+                return f"AI API error ({resp.status}): {text[:200]}"
+            data = await resp.json()
+            return data["choices"][0]["message"]["content"].strip()
 
 
 def calculate_invite_pay_m(invites: int) -> int:
@@ -557,28 +601,6 @@ def parse_discord_id(raw: str) -> Optional[int]:
     if match:
         return int(match.group(1))
     return None
-
-
-async def resolve_username(user_id: int) -> str:
-    now = asyncio.get_running_loop().time()
-    cached = bot.get_user(user_id)
-    if cached:
-        _USERNAME_CACHE[user_id] = (cached.name, now)
-        return cached.name
-    for guild in bot.guilds:
-        member = guild.get_member(user_id)
-        if member:
-            _USERNAME_CACHE[user_id] = (member.name, now)
-            return member.name
-    entry = _USERNAME_CACHE.get(user_id)
-    if entry and (now - entry[1]) < 300.0:
-        return entry[0]
-    try:
-        user = await asyncio.wait_for(bot.fetch_user(user_id), timeout=1.5)
-        _USERNAME_CACHE[user_id] = (user.name, now)
-        return user.name
-    except Exception:
-        return str(user_id)
 
 
 async def resolve_usernames_bulk(user_ids: list[int]) -> dict[int, str]:
@@ -1198,6 +1220,23 @@ async def slash_botbox(
     )
     await interaction.response.send_message(
         embed=embed,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@bot.tree.command(name="ask", description="Ask Shadow's Helper a quick question")
+@app_commands.describe(prompt="What do you want to ask?")
+async def slash_ask(interaction: discord.Interaction, prompt: str):
+    await interaction.response.defer()
+    try:
+        reply = await query_fast_ai(prompt, timeout_s=9.0)
+    except asyncio.TimeoutError:
+        reply = "AI took too long to respond (>9s). Try a shorter question."
+    except Exception as exc:
+        reply = f"AI error: {type(exc).__name__}"
+
+    await interaction.followup.send(
+        reply[:1950],
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
