@@ -73,7 +73,7 @@ PUBLIC_HELP_COMMANDS = (
     "pa",
     "font",
     "math",
-    "ask",
+    "messageai",
     "listall",
     "list",
     "listpick",
@@ -223,8 +223,8 @@ TEMPLATE_HELP_INFO: dict[str, dict[str, str]] = {
         "usage": "`/math 1+1` or `!math 1+1`",
         "desc": "Anyone can use: evaluates math with PEMDAS.",
     },
-    "ask": {
-        "usage": "`/ask <prompt>`",
+    "messageai": {
+        "usage": "`/messageai <prompt>`",
         "desc": "Anyone can use: asks Shadow's Helper for a fast Discord-style reply.",
     },
     "helptemplate": {
@@ -1214,19 +1214,15 @@ async def slash_botbox(
         description=clean_text[:4096],
         color=EMBED_COLOR_CHOICES.get(color.value, discord.Color.blurple()),
     )
-    embed.set_author(
-        name=interaction.user.display_name,
-        icon_url=interaction.user.display_avatar.url,
-    )
     await interaction.response.send_message(
         embed=embed,
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
-@bot.tree.command(name="ask", description="Ask Shadow's Helper a quick question")
+@bot.tree.command(name="messageai", description="Ask Shadow's Helper a quick question")
 @app_commands.describe(prompt="What do you want to ask?")
-async def slash_ask(interaction: discord.Interaction, prompt: str):
+async def slash_messageai(interaction: discord.Interaction, prompt: str):
     await interaction.response.defer()
     try:
         reply = await query_fast_ai(prompt, timeout_s=9.0)
